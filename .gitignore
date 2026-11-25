@@ -19,7 +19,11 @@ data/raw/guidelines/*
 data/raw/grls/*
 !data/raw/grls/.gitkeep
 
+data/processed/clinical_trials/*
 *.parquet
+
+#models
+data/models/*
 
 # IDE
 .idea/
@@ -29,5 +33,3 @@ data/raw/grls/*
 # Local generated GRLS reports and backups
 data/processed/backups/
 data/processed/*_report.json
-data/processed/clinical_trials/
-data/processed/clinical_batches/
