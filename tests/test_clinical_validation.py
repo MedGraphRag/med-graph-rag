@@ -5,7 +5,9 @@ import hashlib
 import pytest
 
 from src.nlp.clinical_relations import ClinicalFragment, ClinicalRelation
-from src.nlp.clinical_validation import check_relation, find_quote_span
+from src.nlp.clinical_validation import (
+    check_and_repair_quote, check_interaction_evidence, check_relation, find_quote_span,
+)
 
 
 @pytest.fixture
@@ -157,8 +159,106 @@ def test_part_of_word_is_not_an_entity_match(sample):
     assert "subject_not_in_quote" in check_relation(fragment, relation).issues
 
 
+def test_checks_case_forms_and_footnotes_in_the_original_quote(sample):
+    fragment, relation = sample
+    relation.subject.name = "верапамил**"
+    relation.object.name = "бета-адреноблокаторами"
+    relation.relation_type = "INTERACTS_WITH"
+    relation.object.kind = "drug"
+    relation.polarity = "affirmed"
+    relation.conditions = ["при совместном применении"]
+    fragment.text = "При совместном применении верапамила**с бета-\nадреноблокаторами риски суммируются."
+    relation.source.quote = fragment.text
+
+    checked = check_relation(fragment, relation)
+
+    assert checked.issues == []
+    assert checked.relation.source.quote == fragment.text
+    assert checked.relation.subject.name == "верапамил**"
+
+
+def test_checks_line_wrap_in_a_drug_and_condition(sample):
+    fragment, relation = sample
+    relation.subject.name = "кальция полистиролсульфонат"
+    relation.object.name = "кишечная непроходимость"
+    relation.conditions = ["в остром периоде"]
+    fragment.text = "Кальция полистирол-\nсульфонат: не применять при кишечной непроходимости в ост-\nром периоде."
+    relation.source.quote = fragment.text
+
+    checked = check_relation(fragment, relation)
+
+    assert checked.issues == []
+    assert checked.relation.source.quote == fragment.text
+
+
+def test_does_not_skip_words_of_a_compound_name_or_change_a_number(sample):
+    fragment, relation = sample
+    relation.subject.name = "бета-адреноблокаторы"
+    relation.conditions = ["в количестве 15 мг"]
+    fragment.text = "Адреноблокаторов иных групп при болезни Б в количестве 150 мг."
+    relation.source.quote = fragment.text
+
+    assert check_relation(fragment, relation).issues == ["subject_not_in_quote", "condition_not_in_quote"]
+
+
+@pytest.mark.parametrize(('quote', 'polarity', 'expected', 'reason'), [
+    ('Снижали дозу ААА с последующим переводом на ААА в комбинации с БББ.',
+     'affirmed', 'coadministration_only', 'coadministration_without_explicit_interaction'),
+    ('ААА (противопоказан детям) применяется в комбинации с БББ.',
+     'affirmed', 'coadministration_only', 'coadministration_without_explicit_interaction'),
+    ('Совместное применение ААА и БББ повышает концентрацию БББ.',
+     'affirmed', 'supported', 'explicit_interaction_or_effect'),
+    ('Не рекомендуется одновременное применение ААА с БББ.',
+     'negated', 'needs_review', 'interaction_polarity_mismatch'),
+    ('Не выявлено взаимодействия между ААА и БББ.',
+     'negated', 'supported', 'explicit_absence_of_interaction'),
+    ('Совместный приём ААА и БББ с ВВВ нежелателен.',
+     'affirmed', 'needs_review', 'interaction_needs_context'),
+    ('ААА принимают утром.\n- для БББ следует учитывать приём ВВВ.',
+     'affirmed', 'needs_review', 'interaction_evidence_not_found'),
+    ('ААА: 20 мг при наличии одного из критериев, включая сопутствующий приём БББ.',
+     'affirmed', 'needs_review', 'interaction_needs_context'),
+])
+def test_classifies_interaction_evidence_and_sets_disputed_status(sample, quote, polarity, expected, reason):
+    fragment, relation = sample
+    relation.subject.name = 'ААА'
+    relation.object.name = 'БББ'
+    relation.object.kind = 'drug'
+    relation.relation_type = 'INTERACTS_WITH'
+    relation.polarity = polarity
+    relation.conditions = []
+    fragment.text = quote
+    relation.source.quote = quote
+
+    report = check_interaction_evidence(relation)
+    checked = check_relation(fragment, relation)
+
+    assert (report.result, report.reason) == (expected, reason)
+    assert report.excerpt is None or report.excerpt in quote
+    assert checked.issues == ([] if expected == 'supported' else [reason])
+    assert checked.relation.status == ('unresolved' if expected == 'supported' else 'disputed')
+    assert checked.relation.source.quote == quote
+
+
 def test_rejected_claim_stays_rejected(sample):
     fragment, relation = sample
     relation.status = "rejected"
 
     assert check_relation(fragment, relation).relation.status == "rejected"
+
+
+def test_repair_recovers_a_literal_quote_after_typographic_changes(sample):
+    fragment, relation = sample
+    fragment.text = fragment.text.replace("противопоказан", "противопо-\nказан")
+    checked = check_and_repair_quote(fragment, relation)
+
+    assert not checked.issues
+    assert checked.relation.source.quote == fragment.text
+    assert checked.relation.polarity == "negated"
+    assert checked.relation.conditions == relation.conditions
+
+
+def test_repair_does_not_supply_a_negation_missing_from_source(sample):
+    fragment, relation = sample
+    fragment.text = fragment.text.replace(" не ", " ")
+    assert "quote_not_found" in check_and_repair_quote(fragment, relation).issues

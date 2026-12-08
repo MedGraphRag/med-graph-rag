@@ -53,9 +53,11 @@ class ClinicalRelation(ExtractionModel):
     conditions: list[NonBlankText]
     description: NonBlankText
     source: RelationSource
-    # auto_checked означает прохождение автоматических проверок, а не
-    # медицинское подтверждение. pending_review читается для старых файлов.
-    status: Literal["unresolved", "auto_checked", "disputed", "rejected", "pending_review"] = "unresolved"
+    # class_level хранит связи с распознанными группами без привязки к отдельным МНН.
+    # pending_review читается для старых файлов.
+    status: Literal[
+        "unresolved", "auto_checked", "class_level", "disputed", "rejected", "pending_review"
+    ] = "unresolved"
 
     @model_validator(mode="after")
     def check_participants(self):

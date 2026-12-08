@@ -6,7 +6,7 @@ from src.nlp.clinical_relations import (
     ClinicalFragment,
     ExtractionResult,
 )
-from src.nlp.clinical_validation import check_relation
+from src.nlp.clinical_validation import check_and_repair_quote
 
 SYSTEM_PROMPT = """
 Извлеки структурированные утверждения только из переданного текста КР.
@@ -75,5 +75,5 @@ def extract_relations(
     )
 
     return ExtractionResult(relations=[
-        check_relation(fragment, relation).relation for relation in result.relations
+        check_and_repair_quote(fragment, relation).relation for relation in result.relations
     ])

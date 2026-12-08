@@ -16,7 +16,12 @@ from pydantic import Field
 from src.nlp.clinical_extractor import extract_relations
 from src.nlp.clinical_llm import extraction_client
 from src.nlp.clinical_relations import ClinicalFragment, ExtractionModel, NonBlankText
-from src.nlp.clinical_resolver import ResolvedClinicalRelation, resolve_relation_drugs
+from src.nlp.clinical_resolver import (
+    RegistrationIndex,
+    ResolvedClinicalRelation,
+    registration_path,
+    resolve_relation_drugs,
+)
 from src.nlp.grls_resolver import DrugResolver
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
@@ -103,10 +108,12 @@ def input_signature(pages: list[PreparedPage], dictionary: Path) -> dict:
                          sort_keys=True).encode("utf-8")
     # Изменившиеся проверки/промпт требуют нового запуска, а не смешения результатов.
     modules = ["clinical_batch", "clinical_extractor", "clinical_llm", "clinical_relations",
-               "clinical_validation", "clinical_resolver", "grls_resolver"]
+               "clinical_validation", "clinical_resolver", "clinical_names", "grls_resolver"]
+    registration = registration_path(dictionary)
     return {
         "pages_sha256": hashlib.sha256(encoded).hexdigest(),
         "dictionary_sha256": digest_file(dictionary),
+        "registration_sha256": digest_file(registration) if registration is not None else None,
         "pipeline_sha256": {name: digest_file(Path(__file__).with_name(name + ".py"))
                             for name in modules},
     }
@@ -158,6 +165,7 @@ def run_batch(pages: list[PreparedPage], dictionary: Path, output: Path,
     if retry_errors and not resume:
         raise BatchInputError("--retry-errors требует --resume")
     signature = input_signature(pages, dictionary)
+    registration = registration_path(dictionary)
     manifest_path = output / "manifest.json"
     if resume:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -170,6 +178,7 @@ def run_batch(pages: list[PreparedPage], dictionary: Path, output: Path,
     else:
         # Проверяем справочник до создания каталога результата.
         resolver = DrugResolver(dictionary)
+        registrations = RegistrationIndex(registration) if registration is not None else None
         output.mkdir(parents=True, exist_ok=False)
         manifest = {"schema_version": 1, "input": signature, "model": None,
                     "created_at": datetime.now(timezone.utc).isoformat()}
@@ -200,6 +209,7 @@ def run_batch(pages: list[PreparedPage], dictionary: Path, output: Path,
         if nonempty:
             if resume:
                 resolver = DrugResolver(dictionary)
+                registrations = RegistrationIndex(registration) if registration is not None else None
             with extraction_client() as (client, model):
                 if manifest["model"] is not None and manifest["model"] != model:
                     raise BatchInputError("Модель изменилась; укажите новый --output-dir")
@@ -217,7 +227,10 @@ def run_batch(pages: list[PreparedPage], dictionary: Path, output: Path,
                     try:
                         fragment = page.fragment()
                         result = extract_relations(fragment, client=client, model=model)
-                        resolved = [resolve_relation_drugs(item, resolver) for item in result.relations]
+                        resolved = [
+                            resolve_relation_drugs(item, resolver, registrations=registrations)
+                            for item in result.relations
+                        ]
                         record.update(status="completed", result=PageResult(
                             fragment=fragment, relations=resolved,
                         ).model_dump())

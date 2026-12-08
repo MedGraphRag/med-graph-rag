@@ -13,7 +13,7 @@ import polars as pl
 from src.nlp.clinical_extractor import extract_relations
 from src.nlp.clinical_llm import extraction_client
 from src.nlp.clinical_relations import ClinicalFragment
-from src.nlp.clinical_resolver import resolve_relation_drugs
+from src.nlp.clinical_resolver import RegistrationIndex, registration_path, resolve_relation_drugs
 from src.nlp.grls_resolver import DrugResolver
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -103,6 +103,8 @@ def main(argv=None) -> int:
 
     fragment = read_fragment(args.pages, args.document, args.page, shortest=args.shortest)
     resolver = DrugResolver(args.dictionary)
+    registration = registration_path(args.dictionary)
+    registrations = RegistrationIndex(registration) if registration is not None else None
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     output = args.output or DATA_DIR / "clinical_trials" / f"trial_{timestamp}.json"
@@ -124,7 +126,10 @@ def main(argv=None) -> int:
 
     print("Ответ модели получен; сопоставляю названия с ГРЛС...", flush=True)
     resolution_started = perf_counter()
-    resolved = [resolve_relation_drugs(relation, resolver) for relation in result.relations]
+    resolved = [
+        resolve_relation_drugs(relation, resolver, registrations=registrations)
+        for relation in result.relations
+    ]
     resolution_seconds = perf_counter() - resolution_started
     print(f"Время сопоставления с ГРЛС: {resolution_seconds:.2f} с", flush=True)
     report = {
