@@ -33,23 +33,31 @@ MATCH (:GRLSDictionary {name: $dictionary_name})-[:CONTAINS]->(drug:GRLSDrug)
 WHERE (drug.trade_name_norm = $trade_query
        OR drug.trade_name_norm = $inn_query
        OR ($match_dosages AND drug.trade_name_norm =~ $dosage_pattern)
-       OR drug.inn_norm = $inn_query)
+       OR drug.inn_norm IN [$inn_query, $literal_inn])
 RETURN drug.drug_id AS drug_id, drug.trade_name_norm AS trade_name,
        drug.inn_norm AS inn, drug.atx_code AS atx_codes
 ORDER BY trade_name, inn, drug_id
 """
 
+REGISTERED_CLINICAL_INN_QUERY = """
+MATCH (inn:INN {key: 'name:' + $literal_inn, source: 'clinical_export_registration'})
+RETURN inn.key AS drug_id, inn.name_norm AS trade_name, inn.name_norm AS inn, [] AS atx_codes
+"""
+
 
 class GRLSGraphResolver:
-    def __init__(self, driver: Driver, *, database: str | None = None, dictionary_name: str = "main"):
+    def __init__(self, driver: Driver, *, database: str | None = None, dictionary_name: str = "main",
+                 include_clinical_inns: bool = False):
         self.driver = driver
         self.database = database
         self.dictionary_name = dictionary_name
+        self.include_clinical_inns = include_clinical_inns
 
     def search(self, query: str) -> GRLSDictionarySearchResult:
         """Search unique normalized mappings, independently of registration count."""
         trade_query = normalize_trade_query(query)
         inn_query = normalize_query(query)
+        literal_inn = " ".join(query.lower().split())
         if not trade_query and not inn_query:
             return GRLSDictionarySearchResult(query=query)
         has_dosage = bool(re.search(r"\d+(?:[.,]\d+)?\s*(?:мкг|мг|мл|г|%|ме)", query.lower()))
@@ -57,15 +65,23 @@ class GRLSGraphResolver:
             rows = session.execute_read(
                 lambda tx: tx.run(
                     SEARCH_QUERY, trade_query=trade_query, inn_query=inn_query,
+                    literal_inn=literal_inn,
                     dictionary_name=self.dictionary_name,
                     match_dosages=not has_dosage,
                     dosage_pattern=re.escape(trade_query) + r"\s+\d.*",
                 ).data()
             )
+            if not rows and self.include_clinical_inns:
+                rows = session.execute_read(
+                    lambda tx: tx.run(REGISTERED_CLINICAL_INN_QUERY, literal_inn=literal_inn).data()
+                )
         matches = [GRLSDictionaryMatch.model_validate(row) for row in rows]
+        variants = {(match.trade_name, match.inn) for match in matches}
+        inns = {match.inn for match in matches}
+        exact_inn = inns in ({inn_query}, {literal_inn})
         return GRLSDictionarySearchResult(
             query=query, matches=matches,
-            ambiguous=len({(match.trade_name, match.inn) for match in matches}) > 1,
+            ambiguous=len(variants) > 1 and not exact_inn,
         )
 
     def search_records(self, query: str, *, source_snapshot: str | None = None) -> GRLSDrugSearchResult:

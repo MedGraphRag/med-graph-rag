@@ -13,6 +13,8 @@ from pydantic import ValidationError
 
 from src.graph import prescription_cli
 from src.graph.prescription_graph import (
+    AUTO_CHECKED_CONTRAINDICATION_QUERY,
+    AUTO_CHECKED_INTERACTION_QUERY,
     CONTRAINDICATION_QUERY,
     INTERACTION_QUERY,
     Neo4jPrescriptionChecker,
@@ -222,6 +224,35 @@ def test_graph_answer_is_reproducible_with_multiple_sources(graph):
 
     assert forward.model_dump_json() == backward.model_dump_json()
     assert len(forward.matches) == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "assertion_query", "candidate"),
+    [
+        ("disease", AUTO_CHECKED_CONTRAINDICATION_QUERY, {
+            **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
+            "mapping_method": "curated_alias", "description": "Синтетическое ограничение.",
+        }),
+        ("interaction", AUTO_CHECKED_INTERACTION_QUERY, INTERACTION),
+    ],
+)
+def test_auto_checked_candidates_keep_their_own_status(graph, kind, assertion_query, candidate):
+    checker, _, transaction = graph
+    checker.include_auto_checked = True
+    transaction.run.return_value.data.side_effect = [[], [
+        {**candidate, "assertion_id": "test-export:1"},
+    ]]
+
+    if kind == "disease":
+        result = checker.check_drug_disease("альфа", "Z99.9")
+    else:
+        result = checker.check_drug_drug("бета", "альфа")
+
+    assert result.status == "auto_checked_match"
+    assert result.matches == ()
+    assert result.auto_checked_matches[0].status == "auto_checked"
+    assert result.auto_checked_matches[0].source.model_dump() == SOURCE
+    assert transaction.run.call_args.args[0] == assertion_query
 
 
 def configure_cli(monkeypatch, driver):
