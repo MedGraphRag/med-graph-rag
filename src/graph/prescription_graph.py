@@ -3,6 +3,8 @@
 from neo4j import Driver
 
 from src.graph.prescription_checker import (
+    AutoCheckedContraindication,
+    AutoCheckedInteraction,
     ConfirmedContraindication,
     ConfirmedInteraction,
     DrugDiseaseNameCheckResult,
@@ -42,6 +44,32 @@ RETURN r.status AS status, {
 } AS relation
 """
 
+AUTO_CHECKED_CONTRAINDICATION_QUERY = """
+MATCH (inn:INN {key: $inn_key})<-[:SUBJECT_INN]-(a:ClinicalAssertion)
+      -[binding:TARGET_ICD10]->(disease:ICD10 {code: $icd10_code})
+WHERE a.relation_type = 'CONTRAINDICATED_FOR'
+  AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
+  AND a.evidence_review = 'restriction_wording'
+RETURN a.id AS assertion_id, inn.name_norm AS drug_inn, disease.code AS icd10_code,
+       a.object_name AS disease_name, binding.method AS mapping_method,
+       a.description AS description, a.conditions AS conditions,
+       a { .document_id, .location, .quote } AS source
+ORDER BY a.document_id, a.page_number, a.id
+"""
+
+AUTO_CHECKED_INTERACTION_QUERY = """
+MATCH (first:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:OBJECT_INN]->(second:INN)
+WHERE a.relation_type = 'INTERACTS_WITH'
+  AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
+  AND a.evidence_review = 'supported'
+  AND ((first.key = $first_key AND second.key = $second_key)
+       OR (first.key = $second_key AND second.key = $first_key))
+RETURN a.id AS assertion_id, first.name_norm AS first_drug_inn,
+       second.name_norm AS second_drug_inn, a.description AS description,
+       a.conditions AS conditions, a { .document_id, .location, .quote } AS source
+ORDER BY a.document_id, a.page_number, a.id
+"""
+
 
 class Neo4jPrescriptionChecker:
     """Соединяет поиск названий с чтением клинических связей.
@@ -56,10 +84,12 @@ class Neo4jPrescriptionChecker:
         resolver: DrugNameResolver,
         *,
         database: str | None = None,
+        include_auto_checked: bool = False,
     ):
         self.driver = driver
         self.resolver = resolver
         self.database = database
+        self.include_auto_checked = include_auto_checked
 
     def _read(self, query: str, **parameters) -> list[dict]:
         # Результат полностью читается внутри управляемой транзакции.
@@ -87,17 +117,22 @@ class Neo4jPrescriptionChecker:
 
         inn = search.matches[0].inn.strip()
         code = icd10_code.strip()
-        rows = self._read(
-            CONTRAINDICATION_QUERY, inn_key="name:" + inn, icd10_code=code
-        )
+        parameters = {"inn_key": "name:" + inn, "icd10_code": code}
+        rows = self._read(CONTRAINDICATION_QUERY, **parameters)
         relations = [
             ConfirmedContraindication.model_validate(row["relation"])
             for row in rows
             if row["status"] == "confirmed"
         ]
         result = check_drug_disease(inn, code, relations)
+        auto_checked_matches = ()
+        if self.include_auto_checked:
+            auto_checked_matches = tuple(
+                AutoCheckedContraindication.model_validate(row)
+                for row in self._read(AUTO_CHECKED_CONTRAINDICATION_QUERY, **parameters)
+            )
         return DrugDiseaseNameCheckResult(
-            drug_search=search, matches=result.matches
+            drug_search=search, matches=result.matches, auto_checked_matches=auto_checked_matches,
         )
 
     def check_drug_drug(
@@ -122,18 +157,21 @@ class Neo4jPrescriptionChecker:
 
         first_inn = first.matches[0].inn.strip()
         second_inn = second.matches[0].inn.strip()
-        rows = self._read(
-            INTERACTION_QUERY,
-            first_key="name:" + first_inn,
-            second_key="name:" + second_inn,
-        )
+        parameters = {"first_key": "name:" + first_inn, "second_key": "name:" + second_inn}
+        rows = self._read(INTERACTION_QUERY, **parameters)
         relations = [
             ConfirmedInteraction.model_validate(row["relation"])
             for row in rows
             if row["status"] == "confirmed"
         ]
         result = check_drug_drug(first_inn, second_inn, relations)
+        auto_checked_matches = ()
+        if self.include_auto_checked:
+            auto_checked_matches = tuple(
+                AutoCheckedInteraction.model_validate(row)
+                for row in self._read(AUTO_CHECKED_INTERACTION_QUERY, **parameters)
+            )
         return DrugDrugNameCheckResult(
             first_drug_search=first, second_drug_search=second,
-            matches=result.matches,
+            matches=result.matches, auto_checked_matches=auto_checked_matches,
         )

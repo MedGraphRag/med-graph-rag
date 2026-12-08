@@ -1,4 +1,4 @@
-"""Командный запуск проверки назначений по подтверждённым связям Neo4j."""
+"""Командный запуск проверки назначений по связям Neo4j."""
 
 import argparse
 import sys
@@ -9,6 +9,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from pydantic import ValidationError
 from polars.exceptions import PolarsError
 
+from src.graph.grls_search import GRLSGraphResolver
 from src.graph.prescription_graph import Neo4jPrescriptionChecker
 from src.nlp.grls_resolver import DrugResolver
 
@@ -17,10 +18,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dictionary", type=Path,
-        default=Path("data/processed/grls_normalized.parquet"),
-        help="Нормализованный справочник лекарств Parquet",
+        help="Локальный справочник Parquet вместо справочника ГРЛС в Neo4j",
     )
     parser.add_argument("--database", help="Имя базы Neo4j")
+    parser.add_argument(
+        "--include-auto-checked", action="store_true",
+        help="Показать автоматически проверенные утверждения с исходным статусом",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     disease = commands.add_parser("drug-disease", help="Лекарство и заболевание")
     disease.add_argument("--drug", required=True)
@@ -34,13 +38,16 @@ def main(argv: list[str] | None = None) -> int:
         # Настройки загружаются после разбора аргументов, чтобы --help работал без .env.
         from src.config import settings
 
-        resolver = DrugResolver(args.dictionary)
         with GraphDatabase.driver(
             settings.neo4j_uri,
             auth=(settings.neo4j_user, settings.neo4j_password),
         ) as driver:
+            resolver = (DrugResolver(args.dictionary) if args.dictionary is not None
+                        else GRLSGraphResolver(driver, database=args.database,
+                                               include_clinical_inns=args.include_auto_checked))
             checker = Neo4jPrescriptionChecker(
-                driver, resolver, database=args.database
+                driver, resolver, database=args.database,
+                include_auto_checked=args.include_auto_checked,
             )
             if args.command == "drug-disease":
                 result = checker.check_drug_disease(args.drug, args.icd10)

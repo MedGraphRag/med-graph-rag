@@ -38,6 +38,19 @@ class ConfirmedInteraction(BaseModel):
     conditions: tuple[NonBlankText, ...] = ()
 
 
+class AutoCheckedContraindication(ConfirmedContraindication):
+    status: Literal["auto_checked"] = "auto_checked"
+    assertion_id: Identifier
+    disease_name: NonBlankText
+    mapping_method: Literal["exact_name", "curated_alias"]
+    description: NonBlankText
+
+
+class AutoCheckedInteraction(ConfirmedInteraction):
+    status: Literal["auto_checked"] = "auto_checked"
+    assertion_id: Identifier
+
+
 class PrescriptionCheckResult(BaseModel):
     matches: tuple[ConfirmedContraindication | ConfirmedInteraction, ...] = ()
 
@@ -52,13 +65,16 @@ class DrugDiseaseNameCheckResult(BaseModel):
 
     drug_search: DrugSearchResult
     matches: tuple[ConfirmedContraindication, ...] = ()
+    auto_checked_matches: tuple[AutoCheckedContraindication, ...] = ()
 
     @computed_field
     @property
-    def status(self) -> Literal["confirmed_match", "insufficient_data", "ambiguous"]:
+    def status(self) -> Literal["confirmed_match", "auto_checked_match", "insufficient_data", "ambiguous"]:
         if self.drug_search.ambiguous:
             return "ambiguous"
-        return "confirmed_match" if self.matches else "insufficient_data"
+        if self.matches:
+            return "confirmed_match"
+        return "auto_checked_match" if self.auto_checked_matches else "insufficient_data"
 
 
 class DrugDrugNameCheckResult(BaseModel):
@@ -67,13 +83,16 @@ class DrugDrugNameCheckResult(BaseModel):
     first_drug_search: DrugSearchResult
     second_drug_search: DrugSearchResult
     matches: tuple[ConfirmedInteraction, ...] = ()
+    auto_checked_matches: tuple[AutoCheckedInteraction, ...] = ()
 
     @computed_field
     @property
-    def status(self) -> Literal["confirmed_match", "insufficient_data", "ambiguous"]:
+    def status(self) -> Literal["confirmed_match", "auto_checked_match", "insufficient_data", "ambiguous"]:
         if self.first_drug_search.ambiguous or self.second_drug_search.ambiguous:
             return "ambiguous"
-        return "confirmed_match" if self.matches else "insufficient_data"
+        if self.matches:
+            return "confirmed_match"
+        return "auto_checked_match" if self.auto_checked_matches else "insufficient_data"
 
 
 def check_drug_disease(
