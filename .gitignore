@@ -19,7 +19,11 @@ data/raw/guidelines/*
 data/raw/grls/*
 !data/raw/grls/.gitkeep
 
+data/processed/clinical_trials/*
 *.parquet
+
+#models
+data/models/*
 
 # IDE
 .idea/
