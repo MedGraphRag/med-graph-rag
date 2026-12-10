@@ -36,7 +36,7 @@ def test_prescription_checker_against_real_neo4j(tmp_path):
     CREATE (second:INN:PrescriptionCheckerTest {
         key: $second_key, name_norm: $second_inn, test_run_id: $run_id
     })
-    CREATE (:INN:PrescriptionCheckerTest {
+    CREATE (third:INN:PrescriptionCheckerTest {
         key: $third_key, name_norm: $third_inn, test_run_id: $run_id
     })
     CREATE (disease:ICD10:PrescriptionCheckerTest {
@@ -53,6 +53,16 @@ def test_prescription_checker_against_real_neo4j(tmp_path):
         conditions: ['synthetic condition']
     }]->(second)
     CREATE (first)-[:INTERACTS_WITH {status: 'unresolved'}]->(second)
+    CREATE (auto:ClinicalAssertion:PrescriptionCheckerTest {
+        test_run_id: $run_id, relation_type: 'INTERACTS_WITH', status: 'auto_checked',
+        polarity: 'affirmed', evidence_review: 'supported'
+    })-[:SUBJECT_INN]->(second)
+    CREATE (auto)-[:OBJECT_INN]->(third)
+    CREATE (negated:ClinicalAssertion:PrescriptionCheckerTest {
+        test_run_id: $run_id, relation_type: 'INTERACTS_WITH', status: 'auto_checked',
+        polarity: 'negated', evidence_review: 'supported'
+    })-[:SUBJECT_INN]->(first)
+    CREATE (negated)-[:OBJECT_INN]->(third)
     """
     with GraphDatabase.driver(
         settings.neo4j_uri,
@@ -88,6 +98,22 @@ def test_prescription_checker_against_real_neo4j(tmp_path):
             assert checker.check_drug_drug(
                 "синтетический а", "синтетический в"
             ).status == "insufficient_data"
+
+            def synthetic_links():
+                return {
+                    (row["inn"], row["other_inn"], row["icd10_code"])
+                    for row in checker.checkable_links()
+                    if row["inn"].endswith(run_id)
+                }
+
+            assert synthetic_links() == {
+                (first_inn, None, code), (first_inn, second_inn, None),
+            }
+            checker.include_auto_checked = True
+            assert synthetic_links() == {
+                (first_inn, None, code), (first_inn, second_inn, None),
+                (second_inn, third_inn, None),
+            }
         finally:
             # Удаляются только узлы этого тестового запуска и их связи.
             with driver.session() as session:

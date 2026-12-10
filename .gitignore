@@ -33,3 +33,11 @@ data/models/*
 # Local generated GRLS reports and backups
 data/processed/backups/
 data/processed/*_report.json
+
+# Local clinical batches and generated outputs
+/data/processed/clinical_batches1/
+/data/processed/clinical_batches1_grls_updated/
+/outputs/
+
+# Local clinical relation repair script
+/src/nlp/clinical_repair.py
