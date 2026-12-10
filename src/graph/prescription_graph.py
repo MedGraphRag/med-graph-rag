@@ -1,6 +1,7 @@
 """Чтение подтверждённых клинических связей из Neo4j."""
 
 from neo4j import Driver
+from typing_extensions import TypedDict
 
 from src.graph.prescription_checker import (
     AutoCheckedContraindication,
@@ -44,31 +45,69 @@ RETURN r.status AS status, {
 } AS relation
 """
 
-AUTO_CHECKED_CONTRAINDICATION_QUERY = """
-MATCH (inn:INN {key: $inn_key})<-[:SUBJECT_INN]-(a:ClinicalAssertion)
-      -[binding:TARGET_ICD10]->(disease:ICD10 {code: $icd10_code})
-WHERE a.relation_type = 'CONTRAINDICATED_FOR'
+AUTO_CHECKED_CONTRAINDICATION_FILTER = """
+a.relation_type = 'CONTRAINDICATED_FOR'
   AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
   AND a.evidence_review = 'restriction_wording'
+"""
+
+AUTO_CHECKED_INTERACTION_FILTER = """
+a.relation_type = 'INTERACTS_WITH'
+  AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
+  AND a.evidence_review = 'supported'
+"""
+
+AUTO_CHECKED_CONTRAINDICATION_QUERY = f"""
+MATCH (inn:INN {{key: $inn_key}})<-[:SUBJECT_INN]-(a:ClinicalAssertion)
+      -[binding:TARGET_ICD10]->(disease:ICD10 {{code: $icd10_code}})
+WHERE {AUTO_CHECKED_CONTRAINDICATION_FILTER.strip()}
 RETURN a.id AS assertion_id, inn.name_norm AS drug_inn, disease.code AS icd10_code,
        a.object_name AS disease_name, binding.method AS mapping_method,
        a.description AS description, a.conditions AS conditions,
-       a { .document_id, .location, .quote } AS source
+       a {{ .document_id, .location, .quote }} AS source
 ORDER BY a.document_id, a.page_number, a.id
 """
 
-AUTO_CHECKED_INTERACTION_QUERY = """
+AUTO_CHECKED_INTERACTION_QUERY = f"""
 MATCH (first:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:OBJECT_INN]->(second:INN)
-WHERE a.relation_type = 'INTERACTS_WITH'
-  AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
-  AND a.evidence_review = 'supported'
+WHERE {AUTO_CHECKED_INTERACTION_FILTER.strip()}
   AND ((first.key = $first_key AND second.key = $second_key)
        OR (first.key = $second_key AND second.key = $first_key))
 RETURN a.id AS assertion_id, first.name_norm AS first_drug_inn,
        second.name_norm AS second_drug_inn, a.description AS description,
-       a.conditions AS conditions, a { .document_id, .location, .quote } AS source
+       a.conditions AS conditions, a {{ .document_id, .location, .quote }} AS source
 ORDER BY a.document_id, a.page_number, a.id
 """
+
+
+CHECKABLE_LINKS_QUERY = f"""
+MATCH (inn:INN)-[r:CONTRAINDICATED_FOR]->(disease:ICD10)
+WHERE r.status = 'confirmed' AND inn.key = 'name:' + inn.name_norm
+RETURN inn.name_norm AS inn, null AS other_inn, disease.code AS icd10_code, disease.name AS icd10_name
+UNION
+MATCH (first:INN)-[r:INTERACTS_WITH]->(second:INN)
+WHERE r.status = 'confirmed'
+  AND first.key = 'name:' + first.name_norm AND second.key = 'name:' + second.name_norm
+RETURN first.name_norm AS inn, second.name_norm AS other_inn, null AS icd10_code, null AS icd10_name
+UNION
+MATCH (inn:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:TARGET_ICD10]->(disease:ICD10)
+WHERE $include_auto_checked AND inn.key = 'name:' + inn.name_norm
+  AND {AUTO_CHECKED_CONTRAINDICATION_FILTER.strip()}
+RETURN inn.name_norm AS inn, null AS other_inn, disease.code AS icd10_code, disease.name AS icd10_name
+UNION
+MATCH (first:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:OBJECT_INN]->(second:INN)
+WHERE $include_auto_checked
+  AND first.key = 'name:' + first.name_norm AND second.key = 'name:' + second.name_norm
+  AND {AUTO_CHECKED_INTERACTION_FILTER.strip()}
+RETURN first.name_norm AS inn, second.name_norm AS other_inn, null AS icd10_code, null AS icd10_name
+"""
+
+
+class CheckableLink(TypedDict):
+    inn: str
+    other_inn: str | None
+    icd10_code: str | None
+    icd10_name: str | None
 
 
 class Neo4jPrescriptionChecker:
@@ -99,6 +138,10 @@ class Neo4jPrescriptionChecker:
             return session.execute_read(
                 lambda tx: tx.run(query, **parameters).data()
             )
+
+    def checkable_links(self) -> list[CheckableLink]:
+        """Возвращает пары с данными, доступными в текущем режиме чекера."""
+        return self._read(CHECKABLE_LINKS_QUERY, include_auto_checked=self.include_auto_checked)
 
     def check_drug_disease(
         self, drug_name: str, icd10_code: str | None
