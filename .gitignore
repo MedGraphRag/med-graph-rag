@@ -37,6 +37,8 @@ data/processed/*_report.json
 # Local clinical batches and generated outputs
 /data/processed/clinical_batches1/
 /data/processed/clinical_batches1_grls_updated/
+/data/processed/clinical_batches2/*
+!/data/processed/clinical_batches2/auto_checked_relations_new.json
 /outputs/
 
 # Local clinical relation repair script
