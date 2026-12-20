@@ -9,7 +9,10 @@ from statistics import median
 
 from pydantic import BaseModel
 
-from src.agents.verdict import MODELS, PROMPT, REQUEST_OPTIONS, Evidence, Run, normalize, request_verdict
+from src.agents.verdict import (
+    MODELS, PROMPT, REQUEST_OPTIONS, Evidence, Item, Run, match_quote_excerpt, normalize, request_verdict,
+    source_id_diagnostics, validation_diagnostics,
+)
 
 
 class Case(BaseModel):
@@ -56,7 +59,11 @@ def summary(cases: list[Case]) -> list[dict]:
         runs = [r for case in cases for r in case.runs if r.model == model]
         elapsed = [r.seconds for r in runs if r.raw]
         row = {"Модель": model, "Запросы": len(runs), "Ответы": len(elapsed)}
-        for name in ("Источники", "Тип и статус", "Условия", "Цитаты", "Текст"):
+        fields = ("Источники", "Текст") if runs[0].interactive else (
+            "Источники", "Тип и статус", "Условия", "Цитаты", "Текст")
+        if runs[0].aggregate:
+            fields = ("Источники", "Текст", "Смысл")
+        for name in fields:
             row[name] = sum(r.checks.get(name, False) for r in runs)
         row["Все проверки"] = sum(r.accepted for r in runs)
         row["Медиана, с"] = round(median(elapsed), 2) if elapsed else "—"
@@ -67,6 +74,7 @@ def summary(cases: list[Case]) -> list[dict]:
 def report(cases: list[Case], timestamp: str) -> str:
     """Create a Markdown report with sources, verdicts and errors."""
     rows = summary(cases)
+    interactive = "Цитаты" not in rows[0]
     lines = [
         "# Вердикты по клиническим рекомендациям", "", timestamp, "", dataset(cases), "",
         "Все модели получили одинаковые данные в каждом примере. Числа в столбцах "
@@ -77,8 +85,9 @@ def report(cases: list[Case], timestamp: str) -> str:
     for row in rows:
         lines.append("| " + " | ".join(map(str, row.values())) + " |")
     lines += [
-        "", "Проверяем полноту ссылок, тип и статус, список условий, дословность "
-        "фрагмента и несколько языковых признаков. Это не оценка медицинской точности. "
+        "", ("Проверяем ID и текст. Цитаты и условия взяты из графа. " if interactive else
+             "Проверяем полноту ссылок, тип и статус, список условий, дословность фрагмента и текст. ")
+        + "Это не оценка медицинской точности. "
         "При чтении сравните объяснение с оригиналом, включая отрицания и ограничения.",
     ]
     for number, case in enumerate(cases, 1):
@@ -105,10 +114,27 @@ def report(cases: list[Case], timestamp: str) -> str:
                 lines += ["HTTP-попытки — " + ", ".join(
                     str(attempt["http_status"]) for attempt in run.attempts
                 ), ""]
-            if run.accepted:
+            if run.checks.get("Источники") is False:
+                lines += [source_id_diagnostics(run, len(case.evidence)), ""]
+            if run.aggregate and run.judge:
+                lines += [f"Проверяющая модель — {run.judge['model']}.", ""]
+            if run.aggregate and run.accepted:
+                lines += ["**Общий вывод по найденным связям**", "", normalize(run.conclusion), ""]
+            elif run.accepted:
                 for item in run.items:
-                    lines += [f"[{item.id}] {normalize(item.explanation)}", "",
-                              "> " + normalize(item.excerpt), ""]
+                    lines += [f"[{item.id}] {normalize(item.explanation)}", ""]
+                    if isinstance(item, Item):
+                        quote = case.evidence[item.id - 1].quote
+                        lines += ["> " + normalize(match_quote_excerpt(quote, item.excerpt) or quote), ""]
+            elif run.interactive and run.verified_items:
+                lines += [f"Неполный ответ: формальные проверки прошли {len(run.verified_items)} из "
+                          f"{len(case.evidence)} объяснений. Не пройдены: {validation_diagnostics(run)}.", ""]
+                for item in run.verified_items:
+                    lines += [f"[{item.id}] {normalize(item.explanation)}", ""]
+                    if isinstance(item, Item):
+                        quote = case.evidence[item.id - 1].quote
+                        lines += ["> " + normalize(match_quote_excerpt(quote, item.excerpt) or quote), ""]
+                lines += ["Остальные объяснения отклонены; исходные ответы сохранены в JSON.", ""]
             elif run.raw:
                 lines += ["Исходный ответ отклонён. Сохранён в JSON для разбора.", ""]
     return "\n".join(lines)
@@ -117,7 +143,7 @@ def report(cases: list[Case], timestamp: str) -> str:
 def export_json(cases: list[Case], timestamp: str) -> str:
     """Save the prompt, original evidence and full responses as JSON."""
     return json.dumps({
-        "timestamp": timestamp, "dataset": dataset(cases), "prompt": PROMPT,
+        "timestamp": timestamp, "dataset": dataset(cases), "prompt": (cases[0].runs[0].system_prompt if cases[0].runs and cases[0].runs[0].interactive else PROMPT),
         "request_options": REQUEST_OPTIONS, "summary": summary(cases),
         "cases": [case.model_dump() for case in cases],
     }, ensure_ascii=False, indent=2)
@@ -146,6 +172,11 @@ def slide(cases: list[Case], timestamp: str) -> str:
     label(96, 349, "Модель", 26, weight=700)
     columns = [(590, "Ответы"), (780, "Тип и статус"), (970, "Условия"),
                (1135, "Цитаты"), (1310, "Все проверки"), (1460, "Время")]
+    if "Смысл" in rows[0]:
+        columns = [(580, "Ответы"), (775, "Источники"), (955, "Текст"),
+                   (1100, "Смысл"), (1290, "Все проверки"), (1470, "Время")]
+    elif "Цитаты" not in rows[0]:
+        columns = [(600, "Ответы"), (825, "Источники"), (1040, "Текст"), (1250, "Все проверки"), (1460, "Время")]
     for x, name in columns:
         label(x, 349, name, 23, weight=700, align="middle")
     for i, row in enumerate(rows):
@@ -161,7 +192,7 @@ def slide(cases: list[Case], timestamp: str) -> str:
             label(x, y, cell, 29, green if name == "Все проверки" else "#183c38", 700, "middle")
         parts.append(f'<path d="M72 {y+35} H1528" stroke="#bfd6cf"/>')
     label(72, 752, "Ответы — доля запросов с текстом. Остальные проверки учитывают только полученные ответы.", 26)
-    label(72, 798, "Время — медиана для полученных ответов. Условия сравниваются в отдельном поле JSON.", 26)
+    label(72, 798, "Время — медиана для полученных ответов. Подробные результаты проверок приведены в JSON.", 26)
     label(72, 847, "Формальное совпадение с источником не гарантирует медицинскую точность.", 26, green, 700)
     return "\n".join(parts + ["</g></svg>"])
 
