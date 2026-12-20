@@ -1,5 +1,4 @@
-"""Opt-in canonical dictionary tests in an isolated membership namespace."""
-import os
+"""Canonical dictionary tests in an isolated membership namespace."""
 import uuid
 
 import polars as pl
@@ -10,7 +9,7 @@ from src.graph.grls_loader import import_grls
 from src.graph.grls_search import GRLSGraphResolver
 from src.nlp.grls_etl import build_normalized_row
 
-pytestmark = pytest.mark.skipif(os.getenv("RUN_NEO4J_TESTS") != "1", reason="Opt-in Neo4j test")
+pytestmark = pytest.mark.neo4j
 
 
 @pytest.fixture

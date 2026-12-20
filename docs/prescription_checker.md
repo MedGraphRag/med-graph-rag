@@ -166,12 +166,12 @@ python -m pytest -q tests/test_streamlit_prescription_check_app.py
 Тесты проверяют статусы и содержимое результатов, обработку неоднозначных названий
 и ошибок, вывод JSON в CLI и отображение результатов в Streamlit. Тесты
 используют подменённые ответы Neo4j.
-Интеграционная проверка на реальном графе требует сервера Neo4j и извлечённых связей.
+Интеграционная проверка требует [запущенного Neo4j](development.md#интеграционные-тесты-neo4j).
 
 Для интеграционного теста с настроенным Neo4j:
 
 ```bash
-RUN_PRESCRIPTION_NEO4J_TESTS=1 python -m pytest -q tests/test_prescription_neo4j.py
+python -m pytest -q -m neo4j tests/test_prescription_neo4j.py
 ```
 
 Тест создаёт синтетические узлы с уникальными идентификаторами и удаляет их
