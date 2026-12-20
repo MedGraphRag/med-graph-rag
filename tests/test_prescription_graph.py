@@ -233,6 +233,22 @@ def test_graph_answer_is_reproducible_with_multiple_sources(graph):
             **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
             "mapping_method": "curated_alias", "description": "Синтетическое ограничение.",
         }),
+        ("disease", AUTO_CHECKED_CONTRAINDICATION_QUERY, {
+            **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
+            "mapping_method": "contextual_alias", "description": "Синтетическое ограничение.",
+        }),
+        ("disease", AUTO_CHECKED_CONTRAINDICATION_QUERY, {
+            **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
+            "mapping_method": "explicit_quote", "description": "Синтетическое ограничение.",
+        }),
+        ("disease", AUTO_CHECKED_CONTRAINDICATION_QUERY, {
+            **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
+            "mapping_method": "inflected_name", "description": "Синтетическое ограничение.",
+        }),
+        ("disease", AUTO_CHECKED_CONTRAINDICATION_QUERY, {
+            **CONTRAINDICATION, "disease_name": "Синтетическое заболевание",
+            "mapping_method": "guideline_abbreviation", "description": "Синтетическое ограничение.",
+        }),
         ("interaction", AUTO_CHECKED_INTERACTION_QUERY, INTERACTION),
     ],
 )

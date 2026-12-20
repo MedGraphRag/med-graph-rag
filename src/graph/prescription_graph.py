@@ -49,6 +49,7 @@ AUTO_CHECKED_CONTRAINDICATION_FILTER = """
 a.relation_type = 'CONTRAINDICATED_FOR'
   AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
   AND a.evidence_review = 'restriction_wording'
+  AND NOT coalesce(binding.requires_context, false)
 """
 
 AUTO_CHECKED_INTERACTION_FILTER = """
@@ -90,7 +91,7 @@ WHERE r.status = 'confirmed'
   AND first.key = 'name:' + first.name_norm AND second.key = 'name:' + second.name_norm
 RETURN first.name_norm AS inn, second.name_norm AS other_inn, null AS icd10_code, null AS icd10_name
 UNION
-MATCH (inn:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:TARGET_ICD10]->(disease:ICD10)
+MATCH (inn:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[binding:TARGET_ICD10]->(disease:ICD10)
 WHERE $include_auto_checked AND inn.key = 'name:' + inn.name_norm
   AND {AUTO_CHECKED_CONTRAINDICATION_FILTER.strip()}
 RETURN inn.name_norm AS inn, null AS other_inn, disease.code AS icd10_code, disease.name AS icd10_name
