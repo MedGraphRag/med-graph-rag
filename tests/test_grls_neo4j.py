@@ -1,8 +1,4 @@
-"""Opt-in integration checks against Neo4j 5; only synthetic GRLS nodes are removed.
-
-Run with RUN_NEO4J_TESTS=1 and the existing NEO4J_* local configuration.
-"""
-import os
+"""Integration checks against Neo4j 5 using synthetic GRLS data."""
 import uuid
 
 import polars as pl
@@ -13,9 +9,7 @@ from src.graph.grls_loader import import_grls
 from src.graph.grls_search import GRLSGraphResolver
 from src.nlp.grls_etl import build_normalized_row
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("RUN_NEO4J_TESTS") != "1", reason="Set RUN_NEO4J_TESTS=1 for Neo4j integration tests",
-)
+pytestmark = pytest.mark.neo4j
 
 
 @pytest.fixture

@@ -1,23 +1,18 @@
 """Проверка реального Neo4j на временных синтетических записях."""
 
-import os
 from uuid import uuid4
 
 import polars as pl
 import pytest
-from neo4j import GraphDatabase
 
 from src.graph.prescription_graph import Neo4jPrescriptionChecker
 from src.nlp.grls_resolver import DrugResolver
 
 
-@pytest.mark.skipif(
-    os.getenv("RUN_PRESCRIPTION_NEO4J_TESTS") != "1",
-    reason="Нужен Neo4j и RUN_PRESCRIPTION_NEO4J_TESTS=1",
-)
-def test_prescription_checker_against_real_neo4j(tmp_path):
-    from src.config import settings
+pytestmark = pytest.mark.neo4j
 
+
+def test_prescription_checker_against_real_neo4j(tmp_path, neo4j_driver):
     run_id = uuid4().hex
     first_inn = "synthetic-a-" + run_id
     second_inn = "synthetic-b-" + run_id
@@ -64,61 +59,57 @@ def test_prescription_checker_against_real_neo4j(tmp_path):
     })-[:SUBJECT_INN]->(first)
     CREATE (negated)-[:OBJECT_INN]->(third)
     """
-    with GraphDatabase.driver(
-        settings.neo4j_uri,
-        auth=(settings.neo4j_user, settings.neo4j_password),
-    ) as driver:
-        try:
-            with driver.session() as session:
-                session.run(
-                    query, run_id=run_id, first_inn=first_inn,
-                    second_inn=second_inn, third_inn=third_inn,
-                    first_key="name:" + first_inn,
-                    second_key="name:" + second_inn,
-                    third_key="name:" + third_inn,
-                    code=code, document_id="synthetic-" + run_id,
-                    quote="  Synthetic test quote.  ",
-                ).consume()
-            checker = Neo4jPrescriptionChecker(
-                driver, DrugResolver(dictionary_path)
-            )
-            disease = checker.check_drug_disease("синтетический а", code)
-            forward = checker.check_drug_drug("синтетический а", "синтетический б")
-            reverse = checker.check_drug_drug("синтетический б", "синтетический а")
+    try:
+        with neo4j_driver.session() as session:
+            session.run(
+                query, run_id=run_id, first_inn=first_inn,
+                second_inn=second_inn, third_inn=third_inn,
+                first_key="name:" + first_inn,
+                second_key="name:" + second_inn,
+                third_key="name:" + third_inn,
+                code=code, document_id="synthetic-" + run_id,
+                quote="  Synthetic test quote.  ",
+            ).consume()
+        checker = Neo4jPrescriptionChecker(
+            neo4j_driver, DrugResolver(dictionary_path)
+        )
+        disease = checker.check_drug_disease("синтетический а", code)
+        forward = checker.check_drug_drug("синтетический а", "синтетический б")
+        reverse = checker.check_drug_drug("синтетический б", "синтетический а")
 
-            assert disease.status == "confirmed_match"
-            assert len(disease.matches) == 1
-            assert disease.matches[0].source.quote == "  Synthetic test quote.  "
-            assert disease.matches[0].conditions == ("synthetic condition",)
-            assert forward.status == reverse.status == "confirmed_match"
-            assert len(forward.matches) == 1
-            assert forward.matches == reverse.matches
-            assert forward.matches[0].first_drug_inn == first_inn
-            assert forward.matches[0].second_drug_inn == second_inn
-            assert checker.check_drug_drug(
-                "синтетический а", "синтетический в"
-            ).status == "insufficient_data"
+        assert disease.status == "confirmed_match"
+        assert len(disease.matches) == 1
+        assert disease.matches[0].source.quote == "  Synthetic test quote.  "
+        assert disease.matches[0].conditions == ("synthetic condition",)
+        assert forward.status == reverse.status == "confirmed_match"
+        assert len(forward.matches) == 1
+        assert forward.matches == reverse.matches
+        assert forward.matches[0].first_drug_inn == first_inn
+        assert forward.matches[0].second_drug_inn == second_inn
+        assert checker.check_drug_drug(
+            "синтетический а", "синтетический в"
+        ).status == "insufficient_data"
 
-            def synthetic_links():
-                return {
-                    (row["inn"], row["other_inn"], row["icd10_code"])
-                    for row in checker.checkable_links()
-                    if row["inn"].endswith(run_id)
-                }
-
-            assert synthetic_links() == {
-                (first_inn, None, code), (first_inn, second_inn, None),
+        def synthetic_links():
+            return {
+                (row["inn"], row["other_inn"], row["icd10_code"])
+                for row in checker.checkable_links()
+                if row["inn"].endswith(run_id)
             }
-            checker.include_auto_checked = True
-            assert synthetic_links() == {
-                (first_inn, None, code), (first_inn, second_inn, None),
-                (second_inn, third_inn, None),
-            }
-        finally:
-            # Удаляются только узлы этого тестового запуска и их связи.
-            with driver.session() as session:
-                session.run(
-                    "MATCH (n:PrescriptionCheckerTest {test_run_id: $run_id}) "
-                    "DETACH DELETE n",
-                    run_id=run_id,
-                ).consume()
+
+        assert synthetic_links() == {
+            (first_inn, None, code), (first_inn, second_inn, None),
+        }
+        checker.include_auto_checked = True
+        assert synthetic_links() == {
+            (first_inn, None, code), (first_inn, second_inn, None),
+            (second_inn, third_inn, None),
+        }
+    finally:
+        # Удаляются только узлы этого тестового запуска и их связи.
+        with neo4j_driver.session() as session:
+            session.run(
+                "MATCH (n:PrescriptionCheckerTest {test_run_id: $run_id}) "
+                "DETACH DELETE n",
+                run_id=run_id,
+            ).consume()

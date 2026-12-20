@@ -189,7 +189,7 @@ RETURN drug.trade_name_norm AS trade_name,
 python -m pytest -q tests/test_grls_graph.py tests/test_grls_dictionary.py tests/test_grls_resolver.py
 
 # С настроенными NEO4J_* и запущенным Neo4j:
-RUN_NEO4J_TESTS=1 python -m pytest -q tests/test_grls_neo4j.py tests/test_grls_dictionary_neo4j.py tests/test_icd10_neo4j.py
+python -m pytest -q -m neo4j tests/test_grls_neo4j.py tests/test_grls_dictionary_neo4j.py tests/test_icd10_neo4j.py
 ```
 
 Интеграционные тесты используют случайный префикс для синтетических записей,
@@ -197,4 +197,5 @@ RUN_NEO4J_TESTS=1 python -m pytest -q tests/test_grls_neo4j.py tests/test_grls_d
 импорт, независимые массивы кодов, происхождение страниц, изоляция снимков,
 откат пакета при конфликте и сохранность всех узлов/связей МКБ-10. Ограничения
 схемы остаются установленными. Для старого набора тестов МКБ-10 требуется заранее
-загруженная иерархия.
+загруженная иерархия. Команды подготовки базы и запуска всех тестов описаны
+в [инструкции для разработчика](development.md#интеграционные-тесты-neo4j).
