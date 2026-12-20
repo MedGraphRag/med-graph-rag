@@ -2,10 +2,13 @@
 
 from datetime import datetime, timezone
 from itertools import combinations
+import logging
 from pathlib import Path
+import traceback
 
 import streamlit as st
 from neo4j.exceptions import DriverError, Neo4jError
+from pydantic import ValidationError
 
 from src.agents.prescription_workflow import (
     PrescriptionFinding,
@@ -13,13 +16,17 @@ from src.agents.prescription_workflow import (
     build_prescription_workflow,
     local_prescription_checker,
 )
-from src.agents.verdict import MODELS, request_verdict
-from src.agents.verdict_benchmark import Case, export_json, report as make_report, slide, summary
+from src.agents.combined_verdict import judge_for, request_automatic_verdict
+from src.agents.verdict import Evidence, source_recommendation, validation_diagnostics
+from src.agents.verdict_benchmark import Case, export_json, report as make_report, slide
 from src.graph.grls_dictionary import DEFAULT_DICTIONARY
 from src.graph.prescription_checker import ConfirmedInteraction
 from src.graph.prescription_graph import CheckableLink
 from src.nlp.grls_resolver import DrugResolver
+from src.ui.components.clinical_text import format_clinical_text, show_clinical_quote
 
+
+logger = logging.getLogger(__name__)
 
 LEGAL_DISCLAIMER = (
     "Внимание! Данная система носит исключительно справочно-поисковый характер "
@@ -38,16 +45,15 @@ def show_finding(finding: PrescriptionFinding) -> None:
             st.markdown("**Автоматически проверенное утверждение**")
         if isinstance(relation, ConfirmedInteraction):
             st.text(f"МНН: {relation.first_drug_inn} + {relation.second_drug_inn}")
-            st.text(relation.description)
+            st.text(format_clinical_text(relation.description))
         else:
             st.text(f"МНН: {relation.drug_inn} · МКБ-10: {relation.icd10_code}")
-        st.text(f"Документ {relation.source.document_id} · {relation.source.location}")
-        st.markdown("**Цитата**")
-        st.text(relation.source.quote)
+        st.text(f"Документ {relation.source.document_id} · {format_clinical_text(relation.source.location)}")
+        show_clinical_quote(relation.source.quote)
         if relation.conditions:
             st.markdown("**Условия применимости**")
             for condition in relation.conditions:
-                st.text(condition)
+                st.text(format_clinical_text(condition))
 
 
 def show_report(report: PrescriptionState) -> None:
@@ -65,9 +71,36 @@ def show_report(report: PrescriptionState) -> None:
         st.info("В доступных источниках связь не найдена.")
 
 
-def show_verdict(reports: list[PrescriptionState], models: list[str]) -> None:
-    """Request explanations from selected models and show or export their results."""
-    evidence = [entry for result in reports for entry in result["evidence"]]
+def graph_conclusion(evidence: list[Evidence]) -> str:
+    """Keep one source-based result visible even when the draft failed review."""
+    lines = []
+    for entry in evidence:
+        text = source_recommendation(entry)
+        if not text:
+            # Prefer the complete source over a model paraphrase or an extracted
+            # description that could omit a condition. Mark an incomplete excerpt.
+            text = format_clinical_text(entry.quote, hide_reference_marks=True)
+            if text.endswith(","):
+                text = text[:-1] + "…"
+            name = entry.pair.partition(" · ")[0]
+            text = f"{name.capitalize() if name.islower() else name} — «{text}»"
+        else:
+            text = format_clinical_text(text, hide_reference_marks=True)
+        if entry.conditions:
+            extra = [format_clinical_text(c, hide_reference_marks=True) for c in entry.conditions]
+            missing = [c for c in extra if c.casefold() not in text.casefold()]
+            if missing:
+                text += " Условия — " + ", ".join(missing) + "."
+        lines.append(text)
+    return "\n\n".join(lines)
+
+
+def show_verdict(reports: list[PrescriptionState]) -> None:
+    """Show the first reviewed conclusion or the source-based fallback."""
+    all_evidence = [entry for result in reports for entry in result["evidence"]]
+    # Different trade names for the same INN may lead to exactly the same evidence.
+    # Keep the original pair reports, but send each identical record to a model once.
+    evidence = list({entry.model_dump_json(): entry for entry in all_evidence}.values())
     missing = sum(result["result"].status == "insufficient_data" for result in reports)
     ambiguous = sum(result["result"].status == "ambiguous" for result in reports)
     st.markdown("**Вердикт агента**")
@@ -77,6 +110,9 @@ def show_verdict(reports: list[PrescriptionState], models: list[str]) -> None:
         st.caption(f"Пар без данных — {missing}. Отсутствие связи не доказывает безопасность.")
     if not evidence:
         return
+    if len(all_evidence) > len(evidence):
+        st.caption(f"Повторяющихся записей в вердикте объединено: {len(all_evidence) - len(evidence)}. "
+                   "Исходные результаты по парам сохранены ниже.")
     interactions = sum(entry.kind == "interaction" for entry in evidence)
     auto = sum(entry.status == "auto_checked" for entry in evidence)
     st.markdown(
@@ -84,38 +120,44 @@ def show_verdict(reports: list[PrescriptionState], models: list[str]) -> None:
         f"на взаимодействия — **{interactions}**. Только автоматическую проверку прошли **{auto}**. "
         "Применимость к конкретному случаю должен оценить врач."
     )
-    if not models:
-        st.caption("Сводка по графу. Модель не вызывалась.")
-        return
     from src.config import settings
 
     key = settings.openrouter_api_key
-    if not key or not key.get_secret_value().strip():
-        st.warning("Для вердикта модели добавьте OPENROUTER_API_KEY в .env и перезапустите Streamlit.")
-        return
     case = Case(evidence=evidence, runs=[])
     timestamp = datetime.now(timezone.utc).isoformat()
-    for model in models:
-        with st.spinner(f"Готовим объяснение · {model}"):
-            run = request_verdict(evidence, model, key)
-        case.runs.append(run)
-        st.caption(f"{model} · {run.seconds} с")
-        if not run.accepted:
-            failed = ", ".join(name for name, ok in run.checks.items() if not ok)
-            st.warning(run.error or f"Объяснение отклонено. Не пройдены проверки — {failed}.")
-            continue
-        for item, entry in zip(run.items, evidence, strict=True):
-            label = "автопроверка" if entry.status == "auto_checked" else "подтверждено в графе"
-            st.text(f"{entry.pair} · {label}")
-            st.text(item.explanation)
-            if entry.conditions:
-                st.text("Условия — " + ", ".join(entry.conditions))
-            st.caption(f"КР {entry.document_id} · {entry.location}")
-            st.text(f"«{item.excerpt}»")
-    if len(models) > 1:
-        st.dataframe(summary([case]), hide_index=True)
-        st.caption("1 — проверка пройдена по всем связям, 0 — не пройдена или нет ответа. "
-                   "Проверки не оценивают медицинскую точность.")
+    if key and key.get_secret_value().strip():
+        status = st.empty()
+        try:
+            with st.spinner("Готовим и проверяем общий вывод…"):
+                case.runs = request_automatic_verdict(evidence, key, progress=status.caption)
+        finally:
+            status.empty()
+
+    primary = next((run for run in case.runs if run.accepted and run.conclusion), None)
+    st.markdown("**Общий вывод по найденным связям**")
+    if primary:
+        st.text(format_clinical_text(primary.conclusion, hide_reference_marks=True))
+        elapsed = sum(run.seconds for run in case.runs)
+        st.caption(f"Автор — {primary.model} · Проверка — {primary.judge['model']} · {elapsed:.2f} с")
+        if len(case.runs) > 1 or primary.judge["model"] != judge_for(primary.model):
+            st.caption("Использована резервная модель.")
+        st.caption("Смысл сверила вторая модель. Это не врачебная проверка.")
+    else:
+        if any(run.daily_limit or run.judge.get("daily_limit") for run in case.runs):
+            st.caption("Составлен по источникам графа. Исчерпан дневной лимит бесплатных запросов OpenRouter.")
+        else:
+            st.caption("Составлен по источникам графа.")
+        st.text(graph_conclusion(evidence))
+        with st.expander("Почему показан вывод по графу"):
+            if not case.runs:
+                st.caption("OpenRouter не вызывался. Не задан OPENROUTER_API_KEY.")
+            for run in case.runs:
+                reason = validation_diagnostics(run)
+                if not run.error:
+                    reason = f"Не пройдены проверки — {reason}"
+                st.text(f"{run.model} · {run.seconds:.2f} с · {reason}")
+    if not case.runs:
+        return
     st.download_button("Скачать таблицу для слайда", slide([case], timestamp),
                        "comparison.svg", "image/svg+xml", on_click="ignore")
     st.download_button("Скачать сравнение с объяснениями", make_report([case], timestamp),
@@ -125,7 +167,7 @@ def show_verdict(reports: list[PrescriptionState], models: list[str]) -> None:
 
 
 def show_prescription_checks(
-    medications: list[tuple[str, str]], codes: list[str], models: list[str],
+    medications: list[tuple[str, str]], codes: list[str],
 ) -> None:
     """Check every selected drug-disease pair and each unique drug-drug pair."""
     if not medications:
@@ -148,8 +190,32 @@ def show_prescription_checks(
                 }))
                 for (first_label, first_name), (second_label, second_name) in combinations(medications, 2)
             ]
-    except (DriverError, Neo4jError, ValueError):
-        st.error("Проверку выполнить не удалось. Проверьте подключение к Neo4j и настройки .env.")
+    except ValidationError as error:
+        # Report model/field names, not values from clinical data or user input.
+        details = "; ".join(
+            f"{'.'.join(map(str, item['loc'])) or 'model'} ({item['type']})"
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        )
+        st.error("Проверку выполнить не удалось. Данные не прошли проверку формата "
+                 f"({error.title}): {details}.")
+        logger.warning("Prescription validation failed: %s: %s", error.title, details)
+        return
+    except DriverError as error:
+        st.error("Проверку выполнить не удалось. Проверьте подключение к Neo4j и настройки .env. "
+                 f"({type(error).__name__})")
+        logger.warning("Prescription driver error: %s", type(error).__name__)
+        return
+    except Neo4jError as error:
+        st.error("Проверку выполнить не удалось. Neo4j вернул ошибку запроса: "
+                 f"{error.code or type(error).__name__}.")
+        logger.warning("Prescription query failed: %s\n%s", error.code,
+                       "".join(traceback.format_tb(error.__traceback__)))
+        return
+    except ValueError as error:
+        st.error("Проверку выполнить не удалось. Ошибка обработки данных "
+                 f"({type(error).__name__}). Подробности в терминале Streamlit.")
+        logger.warning("Prescription processing failed: %s\n%s", type(error).__name__,
+                       "".join(traceback.format_tb(error.__traceback__)))
         return
 
     verdict = st.container()
@@ -163,7 +229,7 @@ def show_prescription_checks(
                 st.text(label)
                 show_report(report)
     with verdict:
-        show_verdict([result for _, result in contraindications + interactions], models)
+        show_verdict([result for _, result in contraindications + interactions])
 
 
 st.set_page_config(
@@ -171,8 +237,14 @@ st.set_page_config(
     layout="wide"
 )
 
+# Render the page header before accessing the database or reading local data.
+st.title("Система верификации клинических данных")
+st.caption("Модуль ввода диагнозов, связывания с ГРЛС и графового анализа.")
+with st.container(border=True):
+    st.markdown(f"**Юридическое уведомление:** {LEGAL_DISCLAIMER}")
 
-@st.cache_data(ttl=30, show_spinner=False)
+
+@st.cache_data(ttl=30, show_spinner="Загружаем доступные связи из Neo4j…")
 def load_checkable_links() -> list[CheckableLink]:
     """Load graph relations used for input suggestions."""
     with local_prescription_checker() as checker:
@@ -201,7 +273,7 @@ def available_options(
     return inns, codes
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner="Загружаем справочник ГРЛС…")
 def load_drug_resolver(parquet_path: Path) -> DrugResolver | None:
     """Load the drug dictionary if the Parquet file is available."""
     if not parquet_path.exists():
@@ -280,15 +352,6 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# Page layout.
-st.title("Система верификации клинических данных")
-st.caption("Модуль ввода диагнозов, связывания с ГРЛС и графового анализа.")
-
-with st.container(border=True):
-    st.markdown(f"**Юридическое уведомление:** {LEGAL_DISCLAIMER}")
-
-st.markdown("")
-
 col_form, col_results = st.columns([1, 1.2], gap="large")
 
 with col_form:
@@ -317,16 +380,11 @@ with col_form:
             )
 
             if not catalog_available:
-                st.caption("Подсказки Neo4j недоступны. Препарат и код можно ввести вручную.")
+                st.warning("Подсказки Neo4j недоступны. Проверьте запуск Neo4j и настройки .env. "
+                           "Препарат и код можно ввести вручную.")
             st.caption("Для проверки взаимодействий выберите два или более препаратов. Диагнозы можно оставить пустыми.")
-            models = st.multiselect(
-                "Модели OpenRouter для вердикта", options=MODELS, key="verdict_models",
-                placeholder="Без модели · только сводка по графу",
-                help="Выберите несколько моделей для сравнения на одних и тех же данных.",
-            )
-            if models:
-                st.caption("При проверке в OpenRouter уйдут найденные пары, условия, описания и "
-                           "цитаты из КР. Для демонстрации используйте учебные примеры.")
+            st.caption("В OpenRouter передаются найденные пары, условия и цитаты из КР, "
+                       "а для проверки также общий вывод. Используйте учебные примеры.")
             submitted = st.button("Проверить назначения")
 
 with col_results:
@@ -342,7 +400,7 @@ with col_results:
                 icd10_codes.get(item, item).strip().upper()
                 for item in selected_diagnoses if item.strip()
             ))
-            show_prescription_checks(medications, codes, models)
+            show_prescription_checks(medications, codes)
         else:
             st.markdown(
                 "> **Статус:** Ожидание входных данных.\n\n"

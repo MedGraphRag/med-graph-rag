@@ -1,17 +1,19 @@
 """Test the Streamlit prescription form with a mocked Neo4j checker."""
 
 from contextlib import nullcontext
+import json
 from pathlib import Path
 from unittest.mock import Mock, call
 
+import httpx
 import polars as pl
 import pytest
 import streamlit as st
-from neo4j.exceptions import ServiceUnavailable
-from pydantic import SecretStr
+from neo4j.exceptions import ClientError, ServiceUnavailable
+from pydantic import SecretStr, ValidationError
 from streamlit.testing.v1 import AppTest
 
-from src.agents import prescription_workflow, verdict
+from src.agents import combined_verdict, prescription_workflow, verdict
 from src.graph import grls_dictionary
 from src.graph.prescription_checker import (
     AutoCheckedContraindication,
@@ -29,6 +31,9 @@ APP_PATH = Path(__file__).resolve().parents[1] / "src/ui/app.py"
 @pytest.fixture
 def form(monkeypatch, tmp_path):
     """Create a test app with fake graph data and a small drug dictionary."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "openrouter_api_key", None)
     st.cache_data.clear()
     dictionary = tmp_path / "grls.parquet"
     pl.DataFrame({
@@ -55,6 +60,8 @@ def form(monkeypatch, tmp_path):
     )
     app = AppTest.from_file(str(APP_PATH)).run()
     assert not app.exception
+    assert not app.radio
+    assert {widget.key for widget in app.multiselect} == {"medications", "diagnoses"}
     checker.checkable_links.assert_called_once_with()
     checker.check_drug_disease.assert_not_called()
     checker.check_drug_drug.assert_not_called()
@@ -104,7 +111,7 @@ def test_form_shows_both_evidence_statuses_and_original_citations(form):
         drug_inn="test-a", icd10_code="Z99.9",
         source={
             "document_id": "test-2", "location": "Страница 12, раздел 3",
-            "quote": "Вторая цитата.\nПродолжение цитаты.",
+            "quote": "Вторая #цитата**.\nПродолжение цитаты.",
         },
         conditions=("Тестовое условие.",), assertion_id="test-export:1",
         disease_name="Тестовый диагноз", mapping_method="curated_alias",
@@ -127,6 +134,11 @@ def test_form_shows_both_evidence_statuses_and_original_citations(form):
     assert "Документ test-2 · Страница 12, раздел 3" in texts
     assert confirmed.source.quote in texts
     assert auto_checked.source.quote in texts
+    assert "Вторая цитата. Продолжение цитаты." in texts
+    assert "**Цитата**" in labels
+    assert "**Цитата (для чтения)**" not in labels
+    assert not any("Справочные обозначения КР скрыты" in item.value for item in app.caption)
+    assert len(app.get("expander")) >= 2
     assert "Тестовое условие." in texts
 
 
@@ -249,6 +261,49 @@ def test_form_distinguishes_empty_result_from_connection_failure(form):
     assert all("связь не найдена" not in item.value for item in app.info)
 
 
+def test_form_opens_even_when_catalog_cannot_be_loaded(form):
+    app, checker = form
+    st.cache_data.clear()
+    checker.checkable_links.side_effect = ServiceUnavailable("internal-db-address")
+
+    app.run()
+
+    assert not app.exception
+    assert app.title[0].value == "Система верификации клинических данных"
+    assert any("Подсказки Neo4j недоступны" in item.value for item in app.warning)
+    assert app.multiselect(key="medications").options == []
+    assert app.multiselect(key="diagnoses").options == []
+    assert all("internal-db-address" not in item.value for item in app.warning)
+
+
+def test_form_reports_validation_error_without_exposing_raw_values(form):
+    app, checker = form
+    with pytest.raises(ValidationError) as error:
+        ConfirmedContraindication.model_validate({
+            "drug_inn": "test-a", "icd10_code": "Z99.9",
+            "source": {"document_id": "test-1", "location": "internal-db-address", "quote": None},
+        })
+    checker.check_drug_disease.side_effect = error.value
+
+    submit(app)
+
+    assert "Данные не прошли проверку формата" in app.error[0].value
+    assert "ConfirmedContraindication" in app.error[0].value
+    assert "source.quote (string_type)" in app.error[0].value
+    assert "internal-db-address" not in app.error[0].value
+    assert not app.info
+
+
+def test_form_reports_neo4j_query_error_separately(form):
+    app, checker = form
+    checker.check_drug_disease.side_effect = ClientError("internal-db-address")
+
+    submit(app)
+
+    assert "Neo4j вернул ошибку запроса" in app.error[0].value
+    assert "internal-db-address" not in app.error[0].value
+
+
 @pytest.mark.parametrize(
     ("drug_name", "warning"),
     [("  ", "Выберите хотя бы один препарат."), ("Препарат А", "Добавьте второй препарат или укажите код МКБ‑10.")],
@@ -270,14 +325,13 @@ def test_openrouter_only_receives_matches_and_preserves_sources_on_error(form, m
 
     app, checker = form
     monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
-    request = Mock(side_effect=lambda entries, model, key: verdict.Run(
+    request = Mock(side_effect=lambda entries, model, key, **kwargs: verdict.Run(
         model=model, seconds=0.1, error="OpenRouter HTTP 429",
     ))
-    monkeypatch.setattr(verdict, "request_verdict", request)
+    monkeypatch.setattr(combined_verdict, "request_combined_verdict", request)
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="Произвольный ввод"),
     )
-    app.multiselect(key="verdict_models").set_value(list(verdict.MODELS[:2]))
     submit(app, drug_name="Произвольный ввод")
     request.assert_not_called()
     checker.check_drug_disease.return_value.matches = (ConfirmedContraindication(
@@ -285,11 +339,220 @@ def test_openrouter_only_receives_matches_and_preserves_sources_on_error(form, m
         source={"document_id": "test", "location": "Страница 7", "quote": "Оригинал цитаты."},
     ),)
     submit(app, drug_name="Произвольный ввод")
-    assert request.call_count == 2
-    first, second = request.call_args_list
-    assert first.args[0] == second.args[0]
+    assert request.call_count == 3
+    first, second, third = request.call_args_list
+    assert first.args[0] == second.args[0] == third.args[0]
     source, = first.args[0]
     assert source.status == "confirmed" and source.conditions == ["Условие"]
     assert "Произвольный ввод" not in source.model_dump_json()
-    assert any("429" in w.value for w in app.warning)
+    assert not app.warning
+    assert any("Составлен по источникам графа" in item.value for item in app.caption)
     assert source.quote in [item.value for item in app.text]
+
+
+def test_incomplete_openrouter_response_keeps_all_graph_sources(form, monkeypatch):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    first = ConfirmedContraindication(
+        drug_inn="test-a", icd10_code="Z99.9",
+        source={"document_id": "test-1", "location": "Страница 7", "quote": "Первая тестовая цитата."},
+    )
+    second = first.model_copy(update={"source": first.source.model_copy(update={
+        "document_id": "test-2", "quote": "Вторая тестовая цитата.",
+    })})
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"), matches=(first, second),
+    )
+    content = json.dumps({"source_ids": [1], "conclusion": "Тестовое объяснение."})
+    response = httpx.Response(200, request=httpx.Request("POST", verdict.ENDPOINT), json={
+        "choices": [{"message": {"content": content}}],
+    })
+    post = Mock(return_value=response)
+    monkeypatch.setattr(verdict.httpx, "post", post)
+
+    submit(app)
+
+    assert post.call_count == 6
+    assert not app.warning
+    assert first.source.quote in [item.value for item in app.text]
+    assert second.source.quote in [item.value for item in app.text]
+    assert "Тестовое объяснение." not in [item.value for item in app.text]
+    assert [item.value for item in app.markdown].count("**Общий вывод по найденным связям**") == 1
+    assert any(first.source.quote in item.value and second.source.quote in item.value for item in app.text)
+
+
+def test_same_inn_deduplicates_and_shows_one_judged_conclusion(form, monkeypatch):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    first = ConfirmedContraindication(
+        drug_inn="test-a", icd10_code="Z99.8",
+        source={"document_id": "test-1", "location": "Страница 7", "quote": "Первая,тестовая цитата."},
+    )
+    second = first.model_copy(update={"source": first.source.model_copy(update={
+        "document_id": "test-2", "quote": "Вторая тестовая цитата.",
+    })})
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"), matches=(first, second),
+    )
+    conclusion = "Единый вывод по обеим записям."
+    post = Mock(side_effect=[
+        completion({"source_ids": [1, 2], "conclusion": conclusion}),
+        completion({"supported": True, "checks": [{"id": 1, "result": "ok"}, {"id": 2, "result": "ok"}]}),
+    ])
+    monkeypatch.setattr(verdict.httpx, "post", post)
+    app.multiselect(key="medications").set_value(["Торговый А (МНН: test-a)", "test-a"])
+    app.multiselect(key="diagnoses").set_value(["Z99.8 — Диагноз А"])
+    app.button[0].click().run()
+
+    assert not app.exception and post.call_count == 2
+    draft, judge = [call.kwargs["json"] for call in post.call_args_list]
+    assert draft["model"] != judge["model"]
+    sources = json.loads(draft["messages"][1]["content"])
+    assert len(sources) == 2 and sources[0]["quote"] == first.source.quote
+    assert json.loads(judge["messages"][1]["content"])["sources"] == sources
+    assert any("Повторяющихся записей в вердикте объединено: 2" in item.value for item in app.caption)
+    texts = [item.value for item in app.text]
+    assert texts.count(conclusion) == 1
+    assert "Первая, тестовая цитата." in texts
+    assert first.source.quote in texts and second.source.quote in texts
+    assert "**Общий вывод по найденным связям**" in [item.value for item in app.markdown]
+
+
+def completion(payload):
+    return httpx.Response(200, request=httpx.Request("POST", verdict.ENDPOINT), json={
+        "choices": [{"message": {"content": json.dumps(payload)}}],
+    })
+
+
+def test_rejected_text_show_only_original_graph_evidence(form, monkeypatch):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    relation = AutoCheckedContraindication(
+        drug_inn="test-a", icd10_code="Z99.9", assertion_id="test:1",
+        disease_name="Тестовый диагноз", mapping_method="curated_alias",
+        description="Тестовое описание.", conditions=("Тестовое условие.",),
+        source={"document_id": "test", "location": "Страница 7",
+                "quote": "Тестовая #цитата**.\n  Продолжение цитаты."},
+    )
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"), auto_checked_matches=(relation,),
+    )
+    rejected = "Тестовое объяснение с отсутствующим в источнике числом 9999."
+    content = json.dumps({"source_ids": [1], "conclusion": rejected})
+    post = Mock(return_value=httpx.Response(200, request=httpx.Request("POST", verdict.ENDPOINT), json={
+        "choices": [{"message": {"content": content}}],
+    }))
+    monkeypatch.setattr(verdict.httpx, "post", post)
+
+    submit(app)
+
+    assert post.call_count == 6
+    assert not app.warning
+    assert [item.value for item in app.markdown].count("**Общий вывод по найденным связям**") == 1
+    texts = [item.value for item in app.text]
+    assert "Тестовая цитата. Продолжение цитаты." in texts
+    assert relation.source.quote in texts
+    assert relation.conditions[0] in texts
+    assert rejected not in texts
+    assert all(json.loads(call.kwargs["json"]["messages"][1]["content"])[0]["quote"] == relation.source.quote
+               for call in post.call_args_list)
+
+
+def test_ui_displays_corrected_model_verdict_after_text_failure(form, monkeypatch):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    relation = ConfirmedContraindication(
+        drug_inn="test-a", icd10_code="Z99.9",
+        source={"document_id": "test", "location": "Страница 7",
+                "quote": "Тестовая #цитата**.\n  Продолжение цитаты."},
+    )
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"), matches=(relation,),
+    )
+    post = Mock(side_effect=[
+        completion({"source_ids": [1], "conclusion": "В КР указано 999."}),
+        completion({"source_ids": [1], "conclusion": "В КР приведена #тестовая**  формулировка.\nПродолжение."}),
+        completion({"supported": True, "checks": [{"id": 1, "result": "ok"}]}),
+    ])
+    monkeypatch.setattr(verdict.httpx, "post", post)
+
+    submit(app)
+
+    assert post.call_count == 3
+    labels = [entry.value for entry in app.markdown]
+    assert "**Общий вывод по найденным связям**" in labels
+    assert "**Сводка по графу (без объяснения модели)**" not in labels
+    assert not any("Общий вывод не показан" in entry.value for entry in app.warning)
+    assert "В КР приведена тестовая формулировка. Продолжение." in [entry.value for entry in app.text]
+    assert "В КР указано 999." not in [entry.value for entry in app.text]
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_global_judge_refusal_keeps_one_visible_result(form, monkeypatch, repaired):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"),
+        matches=tuple(ConfirmedContraindication(
+            drug_inn="test-a", icd10_code="Z99.9",
+            source={"document_id": name, "location": "Страница 7", "quote": name},
+        ) for name in ("Первое условие.", "Второе условие.")),
+    )
+    draft = {"source_ids": [1, 2], "conclusion": "Отклонённое обобщение."}
+    review = {"supported": False, "checks": [{"id": 1, "result": "ok"}, {"id": 2, "result": "ok"}]}
+    fixed = {"source_ids": [1, 2], "conclusion": "Исправленный вывод по обеим связям."}
+    post = Mock(side_effect=[completion(draft), completion(review), completion(fixed),
+                             completion(review | {"supported": repaired})] + ([] if repaired else [completion(draft)] * 4))
+    monkeypatch.setattr(verdict.httpx, "post", post)
+    submit(app)
+    assert post.call_count == (4 if repaired else 8)
+    messages = post.call_args_list[2].kwargs["json"]["messages"]
+    assert json.loads(messages[2]["content"]) == draft
+    assert "общий текст" in messages[3]["content"]
+    assert [m.value for m in app.markdown].count("**Общий вывод по найденным связям**") == 1
+    texts = [t.value for t in app.text]
+    assert draft["conclusion"] not in texts
+    assert (fixed["conclusion"] in texts) == repaired
+    if not repaired:
+        assert any("Первое условие." in t and "Второе условие." in t for t in texts)
+        assert any("Составлен по источникам графа" in c.value for c in app.caption)
+
+
+def test_automatic_verdict_switches_author_and_missing_key_skips_api(form, monkeypatch):
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="test-a"),
+        matches=(ConfirmedContraindication(
+            drug_inn="test-a", icd10_code="Z99.9",
+            source={"document_id": "test", "location": "Страница 7", "quote": "Тестовая цитата."},
+        ),),
+    )
+    post = Mock(side_effect=[
+        httpx.Response(429, request=httpx.Request("POST", verdict.ENDPOINT)),
+        completion({"source_ids": [1], "conclusion": "Вывод резервной модели."}),
+        completion({"supported": True, "checks": [{"id": 1, "result": "ok"}]}),
+    ])
+    monkeypatch.setattr(verdict.httpx, "post", post)
+    submit(app)
+    assert [c.kwargs["json"]["model"] for c in post.call_args_list] == [
+        verdict.MODELS[0], verdict.MODELS[2], verdict.MODELS[1]]
+    assert any(t.value == "Вывод резервной модели." for t in app.text)
+    assert any("Использована резервная модель" in c.value for c in app.caption)
+    monkeypatch.setattr(settings, "openrouter_api_key", None)
+    submit(app)
+    assert post.call_count == 3
+    assert any("Составлен по источникам графа" in c.value for c in app.caption)
+    assert not any(t.value == "Вывод резервной модели." for t in app.text)
