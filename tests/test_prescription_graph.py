@@ -11,10 +11,12 @@ import pytest
 from neo4j.exceptions import ServiceUnavailable
 from pydantic import ValidationError
 
+from src.agents.prescription_workflow import build_prescription_workflow
 from src.graph import prescription_cli
 from src.graph.prescription_graph import (
     AUTO_CHECKED_CONTRAINDICATION_QUERY,
     AUTO_CHECKED_INTERACTION_QUERY,
+    CHECKABLE_LINKS_QUERY,
     CONTRAINDICATION_QUERY,
     INTERACTION_QUERY,
     Neo4jPrescriptionChecker,
@@ -83,6 +85,16 @@ def test_graph_disease_check_returns_source_and_uses_parameters(graph):
     driver.session.assert_called_once_with(
         database="test-database", default_access_mode="READ"
     )
+
+
+def test_catalog_read_has_a_transaction_timeout(graph):
+    checker, driver, transaction = graph
+
+    assert checker.checkable_links() == []
+
+    session = driver.session.return_value.__enter__.return_value
+    assert session.execute_read.call_args.args[0].timeout == 15
+    transaction.run.assert_called_once_with(CHECKABLE_LINKS_QUERY, include_auto_checked=False)
 
 
 @pytest.mark.parametrize(
@@ -253,6 +265,35 @@ def test_auto_checked_candidates_keep_their_own_status(graph, kind, assertion_qu
     assert result.auto_checked_matches[0].status == "auto_checked"
     assert result.auto_checked_matches[0].source.model_dump() == SOURCE
     assert transaction.run.call_args.args[0] == assertion_query
+
+
+@pytest.mark.parametrize("mapping_method", [
+    "exact_name", "curated_alias", "contextual_alias", "explicit_quote", "inflected_name",
+    "guideline_abbreviation", "guideline_coding", "alphabetical_index", "manual_review",
+])
+def test_extended_icd10_mappings_reach_agent_workflow(graph, mapping_method):
+    checker, _, transaction = graph
+    checker.include_auto_checked = True
+    transaction.run.return_value.data.side_effect = [[], [{
+        **CONTRAINDICATION, "assertion_id": "test-export:1",
+        "disease_name": "Синтетическое заболевание", "mapping_method": mapping_method,
+        "description": "Синтетическое ограничение.",
+    }]]
+
+    result = build_prescription_workflow(checker).invoke({
+        "drug_name": "альфа", "icd10_code": "Z99.9",
+    })
+
+    assert result["result"].status == "auto_checked_match"
+    assert result["result"].auto_checked_matches[0].mapping_method == mapping_method
+    assert result["evidence"][0].status == "auto_checked"
+    assert result["evidence"][0].quote == SOURCE["quote"]
+
+
+def test_context_only_bindings_are_excluded_from_both_search_and_suggestions():
+    for query in (AUTO_CHECKED_CONTRAINDICATION_QUERY, CHECKABLE_LINKS_QUERY):
+        assert "[binding:TARGET_ICD10]" in query
+        assert "AND NOT coalesce(binding.requires_context, false)" in query
 
 
 def configure_cli(monkeypatch, driver):

@@ -66,6 +66,10 @@ def local_prescription_checker() -> Iterator[Neo4jPrescriptionChecker]:
     with GraphDatabase.driver(
         settings.neo4j_uri,
         auth=(settings.neo4j_user, settings.neo4j_password),
+        # A local, interactive check should report connection failures promptly.
+        connection_timeout=5,
+        connection_acquisition_timeout=10,
+        max_transaction_retry_time=0,
     ) as driver:
         resolver = GRLSGraphResolver(driver, include_clinical_inns=True)
         yield Neo4jPrescriptionChecker(driver, resolver, include_auto_checked=True)

@@ -4,10 +4,18 @@ import json
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
+from typing import Literal
 
 
 DEFAULT_ICD10 = Path("data/processed/icd10.json")
 DEFAULT_ALIASES = Path(__file__).resolve().parents[2] / "data/reference/disease_name_to_icd10_aliases.tsv"
+
+# Persisted direct mapping methods, including graphs imported by the extended mapper
+# on feat/streamlit-langgraph-prescription-check.
+ICD10MappingMethod = Literal[
+    "exact_name", "curated_alias", "contextual_alias", "explicit_quote", "inflected_name",
+    "guideline_abbreviation", "guideline_coding", "alphabetical_index", "manual_review",
+]
 
 
 def normalize_disease(name: str) -> str:

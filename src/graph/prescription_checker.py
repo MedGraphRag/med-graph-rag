@@ -3,6 +3,7 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, StringConstraints, computed_field
 
+from src.graph.disease_name_to_icd10 import ICD10MappingMethod
 from src.nlp.grls_resolver import DrugSearchResult
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -42,7 +43,7 @@ class AutoCheckedContraindication(ConfirmedContraindication):
     status: Literal["auto_checked"] = "auto_checked"
     assertion_id: Identifier
     disease_name: NonBlankText
-    mapping_method: Literal["exact_name", "curated_alias"]
+    mapping_method: ICD10MappingMethod
     description: NonBlankText
 
 

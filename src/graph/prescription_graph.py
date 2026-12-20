@@ -1,6 +1,6 @@
 """Чтение подтверждённых клинических связей из Neo4j."""
 
-from neo4j import Driver
+from neo4j import Driver, unit_of_work
 from typing_extensions import TypedDict
 
 from src.graph.prescription_checker import (
@@ -49,6 +49,7 @@ AUTO_CHECKED_CONTRAINDICATION_FILTER = """
 a.relation_type = 'CONTRAINDICATED_FOR'
   AND a.status = 'auto_checked' AND a.polarity = 'affirmed'
   AND a.evidence_review = 'restriction_wording'
+  AND NOT coalesce(binding.requires_context, false)
 """
 
 AUTO_CHECKED_INTERACTION_FILTER = """
@@ -90,7 +91,7 @@ WHERE r.status = 'confirmed'
   AND first.key = 'name:' + first.name_norm AND second.key = 'name:' + second.name_norm
 RETURN first.name_norm AS inn, second.name_norm AS other_inn, null AS icd10_code, null AS icd10_name
 UNION
-MATCH (inn:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[:TARGET_ICD10]->(disease:ICD10)
+MATCH (inn:INN)<-[:SUBJECT_INN]-(a:ClinicalAssertion)-[binding:TARGET_ICD10]->(disease:ICD10)
 WHERE $include_auto_checked AND inn.key = 'name:' + inn.name_norm
   AND {AUTO_CHECKED_CONTRAINDICATION_FILTER.strip()}
 RETURN inn.name_norm AS inn, null AS other_inn, disease.code AS icd10_code, disease.name AS icd10_name
@@ -130,18 +131,23 @@ class Neo4jPrescriptionChecker:
         self.database = database
         self.include_auto_checked = include_auto_checked
 
-    def _read(self, query: str, **parameters) -> list[dict]:
+    def _read(self, query: str, *, transaction_timeout: float | None = None, **parameters) -> list[dict]:
         # Результат полностью читается внутри управляемой транзакции.
+        @unit_of_work(timeout=transaction_timeout)
+        def read(tx):
+            return tx.run(query, **parameters).data()
+
         with self.driver.session(
             database=self.database, default_access_mode="READ"
         ) as session:
-            return session.execute_read(
-                lambda tx: tx.run(query, **parameters).data()
-            )
+            return session.execute_read(read)
 
     def checkable_links(self) -> list[CheckableLink]:
         """Возвращает пары с данными, доступными в текущем режиме чекера."""
-        return self._read(CHECKABLE_LINKS_QUERY, include_auto_checked=self.include_auto_checked)
+        return self._read(
+            CHECKABLE_LINKS_QUERY, transaction_timeout=15,
+            include_auto_checked=self.include_auto_checked,
+        )
 
     def check_drug_disease(
         self, drug_name: str, icd10_code: str | None
