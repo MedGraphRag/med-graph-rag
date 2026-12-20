@@ -1,9 +1,9 @@
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Настройка путей
+# Project paths.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 RAW_DATA_DIR = BASE_DIR / "data" / "raw"
@@ -12,7 +12,7 @@ PROCESSED_DATA_DIR = BASE_DIR / "data" / "processed"
 DATA_DIR = PROCESSED_DATA_DIR
 OUTPUT_FILE = DATA_DIR / "cr_manifest.json"
 
-# Настройки API
+# Clinical guideline API settings.
 API_URL = 'https://apicr.minzdrav.gov.ru/api.ashx'
 PARAMS = {'op': 'GetJsonClinrecsFilterV2'}
 
@@ -24,7 +24,7 @@ HEADERS = {
     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36',
 }
 
-# Payload для фильтрации по нозологиям
+# Request filters for clinical guidelines.
 PAYLOAD = {
     'filters': [
         {
@@ -52,12 +52,9 @@ PAYLOAD = {
 }
 
 class Settings(BaseSettings):
-    """
-    Единый класс настроек и переменных окружения проекта MedGraphRAG.
-    Автоматически считывает значения из файла .env в корне проекта.
-    """
+    """Load MedGraphRAG settings from environment variables and the root .env file."""
 
-    # Настройки базы данных Neo4j
+    # Neo4j connection settings.
     neo4j_uri: str = Field(
         default="bolt://localhost:7687",
         description="Bolt URI для подключения к Neo4j",
@@ -70,7 +67,10 @@ class Settings(BaseSettings):
         description="Пароль пользователя Neo4j",
     )
 
-    # Настройки LLM (Ollama / совместимые API)
+    # OpenRouter key for verdicts, separate from the extraction model.
+    openrouter_api_key: SecretStr | None = None
+
+    # LLM settings for clinical relation extraction.
     llm_base_url: str = Field(
         default="http://localhost:11434/v1",
         description="Base URL API языковой модели",
@@ -84,19 +84,18 @@ class Settings(BaseSettings):
         description="Имя используемой модели",
     )
 
-    # Конфигурация Pydantic Settings
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         env_file_encoding="utf-8",
-        extra="ignore",  # Игнорировать посторонние переменные в .env
+        extra="ignore",  # Ignore unrelated variables in .env.
     )
 
 
-# Создаем единственный экземпляр настроек (синглтон) для использования во всем проекте
+# Shared project settings.
 settings = Settings()
 
 if __name__ == "__main__":
-    # Быстрый тест запуска конфига
+    # Check that the configuration loads without printing secrets.
     print("✓ Файл конфигурации успешно загружен!")
     print(f"Neo4j URI: {settings.neo4j_uri}")
     print(f"Neo4j User: {settings.neo4j_user}")

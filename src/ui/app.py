@@ -1,3 +1,6 @@
+"""Streamlit interface for prescription checks and model verdicts."""
+
+from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 
@@ -10,6 +13,8 @@ from src.agents.prescription_workflow import (
     build_prescription_workflow,
     local_prescription_checker,
 )
+from src.agents.verdict import MODELS, request_verdict
+from src.agents.verdict_benchmark import Case, export_json, report as make_report, slide, summary
 from src.graph.grls_dictionary import DEFAULT_DICTIONARY
 from src.graph.prescription_checker import ConfirmedInteraction
 from src.graph.prescription_graph import CheckableLink
@@ -24,6 +29,7 @@ LEGAL_DISCLAIMER = (
 
 
 def show_finding(finding: PrescriptionFinding) -> None:
+    """Display one graph relation, its status, conditions and original citation."""
     relation = finding["relation"]
     with st.container(border=True):
         if finding["status"] == "confirmed":
@@ -45,6 +51,7 @@ def show_finding(finding: PrescriptionFinding) -> None:
 
 
 def show_report(report: PrescriptionState) -> None:
+    """Display the graph results or ask the user to clarify an ambiguous drug."""
     if report["result"].status == "ambiguous":
         st.warning("Название неоднозначно. Уточните препарат по одному из вариантов.")
         for query, options in report["alternatives"].items():
@@ -58,7 +65,69 @@ def show_report(report: PrescriptionState) -> None:
         st.info("В доступных источниках связь не найдена.")
 
 
-def show_prescription_checks(medications: list[tuple[str, str]], codes: list[str]) -> None:
+def show_verdict(reports: list[PrescriptionState], models: list[str]) -> None:
+    """Request explanations from selected models and show or export their results."""
+    evidence = [entry for result in reports for entry in result["evidence"]]
+    missing = sum(result["result"].status == "insufficient_data" for result in reports)
+    ambiguous = sum(result["result"].status == "ambiguous" for result in reports)
+    st.markdown("**Вердикт агента**")
+    if ambiguous:
+        st.caption(f"Пар с неоднозначным названием — {ambiguous}. Уточните препарат.")
+    if missing:
+        st.caption(f"Пар без данных — {missing}. Отсутствие связи не доказывает безопасность.")
+    if not evidence:
+        return
+    interactions = sum(entry.kind == "interaction" for entry in evidence)
+    auto = sum(entry.status == "auto_checked" for entry in evidence)
+    st.markdown(
+        f"В КР найдено указаний на противопоказания — **{len(evidence) - interactions}**, "
+        f"на взаимодействия — **{interactions}**. Только автоматическую проверку прошли **{auto}**. "
+        "Применимость к конкретному случаю должен оценить врач."
+    )
+    if not models:
+        st.caption("Сводка по графу. Модель не вызывалась.")
+        return
+    from src.config import settings
+
+    key = settings.openrouter_api_key
+    if not key or not key.get_secret_value().strip():
+        st.warning("Для вердикта модели добавьте OPENROUTER_API_KEY в .env и перезапустите Streamlit.")
+        return
+    case = Case(evidence=evidence, runs=[])
+    timestamp = datetime.now(timezone.utc).isoformat()
+    for model in models:
+        with st.spinner(f"Готовим объяснение · {model}"):
+            run = request_verdict(evidence, model, key)
+        case.runs.append(run)
+        st.caption(f"{model} · {run.seconds} с")
+        if not run.accepted:
+            failed = ", ".join(name for name, ok in run.checks.items() if not ok)
+            st.warning(run.error or f"Объяснение отклонено. Не пройдены проверки — {failed}.")
+            continue
+        for item, entry in zip(run.items, evidence, strict=True):
+            label = "автопроверка" if entry.status == "auto_checked" else "подтверждено в графе"
+            st.text(f"{entry.pair} · {label}")
+            st.text(item.explanation)
+            if entry.conditions:
+                st.text("Условия — " + ", ".join(entry.conditions))
+            st.caption(f"КР {entry.document_id} · {entry.location}")
+            st.text(f"«{item.excerpt}»")
+    if len(models) > 1:
+        st.dataframe(summary([case]), hide_index=True)
+        st.caption("1 — проверка пройдена по всем связям, 0 — не пройдена или нет ответа. "
+                   "Проверки не оценивают медицинскую точность.")
+    st.download_button("Скачать таблицу для слайда", slide([case], timestamp),
+                       "comparison.svg", "image/svg+xml", on_click="ignore")
+    st.download_button("Скачать сравнение с объяснениями", make_report([case], timestamp),
+                       "comparison.md", "text/markdown", on_click="ignore")
+    st.download_button("Скачать исходные ответы и цитаты", export_json([case], timestamp),
+                       "responses.json", "application/json", on_click="ignore")
+
+
+def show_prescription_checks(
+    medications: list[tuple[str, str]], codes: list[str], models: list[str],
+) -> None:
+    """Check every selected drug-disease pair and each unique drug-drug pair."""
     if not medications:
         st.warning("Выберите хотя бы один препарат.")
         return
@@ -83,6 +152,7 @@ def show_prescription_checks(medications: list[tuple[str, str]], codes: list[str
         st.error("Проверку выполнить не удалось. Проверьте подключение к Neo4j и настройки .env.")
         return
 
+    verdict = st.container()
     for heading, reports in (
         ("Связи с диагнозами", contraindications),
         ("Взаимодействия препаратов", interactions),
@@ -92,6 +162,8 @@ def show_prescription_checks(medications: list[tuple[str, str]], codes: list[str
             for label, report in reports:
                 st.text(label)
                 show_report(report)
+    with verdict:
+        show_verdict([result for _, result in contraindications + interactions], models)
 
 
 st.set_page_config(
@@ -102,6 +174,7 @@ st.set_page_config(
 
 @st.cache_data(ttl=30, show_spinner=False)
 def load_checkable_links() -> list[CheckableLink]:
+    """Load graph relations used for input suggestions."""
     with local_prescription_checker() as checker:
         return checker.checkable_links()
 
@@ -109,6 +182,7 @@ def load_checkable_links() -> list[CheckableLink]:
 def available_options(
     links: list[CheckableLink], selected_inns: set[str], selected_codes: set[str],
 ) -> tuple[set[str], set[str]]:
+    """Filter drug and diagnosis suggestions by the current selections."""
     inns = set()
     codes = set()
     unfiltered = not selected_inns and not selected_codes
@@ -127,9 +201,9 @@ def available_options(
     return inns, codes
 
 
-# Инициализация DrugResolver с обработкой ошибок доступа к файлу
 @st.cache_resource
 def load_drug_resolver(parquet_path: Path) -> DrugResolver | None:
+    """Load the drug dictionary if the Parquet file is available."""
     if not parquet_path.exists():
         print(f"GRLS parquet not found at: {parquet_path.resolve()}")
         return None
@@ -140,7 +214,7 @@ def load_drug_resolver(parquet_path: Path) -> DrugResolver | None:
         return None
 
 
-# Инициализация справочных данных
+# Load graph and dictionary data for the input form.
 try:
     checkable_links = load_checkable_links()
     catalog_available = True
@@ -154,7 +228,7 @@ icd10_codes = {
 }
 drug_resolver = load_drug_resolver(DEFAULT_DICTIONARY)
 
-# Генерация опций для селекта: объединяем торговое название и МНН
+# Combine trade names and active ingredients in the drug options.
 drug_names = {}
 if drug_resolver and hasattr(drug_resolver, "df"):
     try:
@@ -187,7 +261,7 @@ icd10_options = sorted(
     {label for label, code in icd10_codes.items() if code in available_codes} | set(current_diagnoses)
 )
 
-# UI стилизация кнопок
+# Button styling.
 st.markdown("""
     <style>
     .stButton button {
@@ -206,7 +280,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# Основной макет страницы
+# Page layout.
 st.title("Система верификации клинических данных")
 st.caption("Модуль ввода диагнозов, связывания с ГРЛС и графового анализа.")
 
@@ -222,7 +296,7 @@ with col_form:
         st.subheader("Клинический ввод")
         st.caption("Ввод параметров пациента для проверки.")
 
-        # Подсказки обновляются сразу при выборе, проверка запускается кнопкой.
+        # Update suggestions on selection and run checks only on submit.
         with st.container(border=True):
             selected_diagnoses = st.multiselect(
                 "Диагнозы (МКБ-10)",
@@ -245,6 +319,14 @@ with col_form:
             if not catalog_available:
                 st.caption("Подсказки Neo4j недоступны. Препарат и код можно ввести вручную.")
             st.caption("Для проверки взаимодействий выберите два или более препаратов. Диагнозы можно оставить пустыми.")
+            models = st.multiselect(
+                "Модели OpenRouter для вердикта", options=MODELS, key="verdict_models",
+                placeholder="Без модели · только сводка по графу",
+                help="Выберите несколько моделей для сравнения на одних и тех же данных.",
+            )
+            if models:
+                st.caption("При проверке в OpenRouter уйдут найденные пары, условия, описания и "
+                           "цитаты из КР. Для демонстрации используйте учебные примеры.")
             submitted = st.button("Проверить назначения")
 
 with col_results:
@@ -260,7 +342,7 @@ with col_results:
                 icd10_codes.get(item, item).strip().upper()
                 for item in selected_diagnoses if item.strip()
             ))
-            show_prescription_checks(medications, codes)
+            show_prescription_checks(medications, codes, models)
         else:
             st.markdown(
                 "> **Статус:** Ожидание входных данных.\n\n"

@@ -1,3 +1,5 @@
+"""Test the Streamlit prescription form with a mocked Neo4j checker."""
+
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, call
@@ -6,9 +8,10 @@ import polars as pl
 import pytest
 import streamlit as st
 from neo4j.exceptions import ServiceUnavailable
+from pydantic import SecretStr
 from streamlit.testing.v1 import AppTest
 
-from src.agents import prescription_workflow
+from src.agents import prescription_workflow, verdict
 from src.graph import grls_dictionary
 from src.graph.prescription_checker import (
     AutoCheckedContraindication,
@@ -25,6 +28,7 @@ APP_PATH = Path(__file__).resolve().parents[1] / "src/ui/app.py"
 
 @pytest.fixture
 def form(monkeypatch, tmp_path):
+    """Create a test app with fake graph data and a small drug dictionary."""
     st.cache_data.clear()
     dictionary = tmp_path / "grls.parquet"
     pl.DataFrame({
@@ -58,6 +62,7 @@ def form(monkeypatch, tmp_path):
 
 
 def submit(app, drug_name="Препарат А", code="Z99.9"):
+    """Fill in the form and submit a prescription check."""
     app.multiselect(key="medications").set_value([drug_name] if drug_name else [])
     app.multiselect(key="diagnoses").set_value([code] if code else [])
     app.button[0].click().run()
@@ -65,6 +70,7 @@ def submit(app, drug_name="Препарат А", code="Z99.9"):
 
 
 def test_suggestions_follow_links_in_neo4j_without_resetting_selected_values(form):
+    """Filter suggestions by graph relations without losing selected options."""
     app, checker = form
     medications = app.multiselect(key="medications")
     assert "Без связей (МНН: test-unlinked)" not in medications.options
@@ -88,6 +94,7 @@ def test_suggestions_follow_links_in_neo4j_without_resetting_selected_values(for
 
 
 def test_form_shows_both_evidence_statuses_and_original_citations(form):
+    """Display confirmed and auto-checked relations with their original citations."""
     app, checker = form
     confirmed = ConfirmedContraindication(
         drug_inn="test-a", icd10_code="Z99.9",
@@ -124,6 +131,7 @@ def test_form_shows_both_evidence_statuses_and_original_citations(form):
 
 
 def test_form_checks_each_selected_medication_and_diagnosis(form):
+    """Check every combination of selected medications and diagnoses."""
     app, checker = form
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="test-a"),
@@ -142,6 +150,7 @@ def test_form_checks_each_selected_medication_and_diagnosis(form):
 
 
 def test_existing_form_checks_interactions_without_diagnoses(form):
+    """Allow drug interaction checks without selecting a diagnosis."""
     app, checker = form
     assert [heading.value for heading in app.subheader] == ["Клинический ввод", "Результаты проверки"]
     assert not app.sidebar.markdown
@@ -170,6 +179,7 @@ def test_existing_form_checks_interactions_without_diagnoses(form):
 
 
 def test_form_checks_each_unordered_drug_pair_once(form):
+    """Check each drug pair once, regardless of its order."""
     app, checker = form
     app.multiselect(key="medications").set_value([
         "Торговый А (МНН: test-a)", "Торговый Б (МНН: test-b)", "Препарат В",
@@ -184,6 +194,7 @@ def test_form_checks_each_unordered_drug_pair_once(form):
 
 
 def test_form_names_ambiguous_second_drug(form):
+    """Show alternatives when the second drug name is ambiguous."""
     app, checker = form
     checker.check_drug_drug.return_value = DrugDrugNameCheckResult(
         first_drug_search=DrugSearchResult(query="test-a"),
@@ -202,6 +213,7 @@ def test_form_names_ambiguous_second_drug(form):
 
 
 def test_form_offers_distinct_alternatives_for_ambiguous_drug(form):
+    """Remove duplicate suggestions for an ambiguous drug name."""
     app, checker = form
     first = DrugMatch(trade_name="Вариант А", inn="test-a")
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
@@ -221,6 +233,7 @@ def test_form_offers_distinct_alternatives_for_ambiguous_drug(form):
 
 
 def test_form_distinguishes_empty_result_from_connection_failure(form):
+    """Show different messages for missing relations and database errors."""
     app, checker = form
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="Препарат А"),
@@ -241,6 +254,7 @@ def test_form_distinguishes_empty_result_from_connection_failure(form):
     [("  ", "Выберите хотя бы один препарат."), ("Препарат А", "Добавьте второй препарат или укажите код МКБ‑10.")],
 )
 def test_form_requires_a_checkable_pair(form, drug_name, warning):
+    """Do not query Neo4j until the user supplies a valid pair."""
     app, checker = form
 
     submit(app, drug_name=drug_name, code="")
@@ -248,3 +262,34 @@ def test_form_requires_a_checkable_pair(form, drug_name, warning):
     assert any(item.value == warning for item in app.warning)
     checker.check_drug_disease.assert_not_called()
     checker.check_drug_drug.assert_not_called()
+
+
+def test_openrouter_only_receives_matches_and_preserves_sources_on_error(form, monkeypatch):
+    """Send only matched evidence to models and keep graph sources on API errors."""
+    from src.config import settings
+
+    app, checker = form
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("fake"))
+    request = Mock(side_effect=lambda entries, model, key: verdict.Run(
+        model=model, seconds=0.1, error="OpenRouter HTTP 429",
+    ))
+    monkeypatch.setattr(verdict, "request_verdict", request)
+    checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
+        drug_search=DrugSearchResult(query="Произвольный ввод"),
+    )
+    app.multiselect(key="verdict_models").set_value(list(verdict.MODELS[:2]))
+    submit(app, drug_name="Произвольный ввод")
+    request.assert_not_called()
+    checker.check_drug_disease.return_value.matches = (ConfirmedContraindication(
+        drug_inn="test-a", icd10_code="Z99.9", conditions=("Условие",),
+        source={"document_id": "test", "location": "Страница 7", "quote": "Оригинал цитаты."},
+    ),)
+    submit(app, drug_name="Произвольный ввод")
+    assert request.call_count == 2
+    first, second = request.call_args_list
+    assert first.args[0] == second.args[0]
+    source, = first.args[0]
+    assert source.status == "confirmed" and source.conditions == ["Условие"]
+    assert "Произвольный ввод" not in source.model_dump_json()
+    assert any("429" in w.value for w in app.warning)
+    assert source.quote in [item.value for item in app.text]
