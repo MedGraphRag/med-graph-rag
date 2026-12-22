@@ -1,12 +1,13 @@
 """Generate and validate verdicts from clinical evidence using OpenRouter."""
 
 import json
+from urllib.request import getproxies, proxy_bypass
 import re
 from time import perf_counter, sleep
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 MODELS = (
     "nvidia/nemotron-3.5-lightning:free",
@@ -85,6 +86,28 @@ class Answer(BaseModel):
     items: list[Item]
 
 
+SECTION_LABELS = {
+    "contraindication": "Противопоказания по источникам",
+    "precaution": "Ограничения и предостережения",
+    "interaction": "Взаимодействия препаратов",
+}
+
+
+class Finding(BaseModel):
+    """One source-bound finding. The UI resolves drug names locally."""
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    id: int
+    category: Literal["contraindication", "precaution", "interaction"]
+    explanation: str = Field(min_length=1, max_length=420)
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_missing(cls, data):
+        if isinstance(data, dict) and "missing" in data:
+            return {k: v for k, v in data.items() if k != "missing"}
+        return data
+
+
 class Run(BaseModel):
     """A model response, its validation results and API diagnostics."""
 
@@ -104,7 +127,8 @@ class Run(BaseModel):
     interactive: bool = False
     aggregate: bool = False
     source_ids: list[int] = []
-    conclusion: str = ""
+    overview: str = ""
+    findings: list[Finding] = []
     judge: dict = {}
     selected_attempt: int = 1
     options: dict = {}
@@ -411,8 +435,14 @@ def send_completion(request_messages: list[dict[str, str]], model: str, key: Sec
               system_prompt=request_messages[0]["content"])
     started = perf_counter()
     try:
+        # HTTPX otherwise loads an unrelated ALL_PROXY SOCKS transport even for HTTPS.
+        proxies = getproxies()
+        options = {}
+        if (proxies.get("all", "").startswith("socks") and proxies.get("https", "").startswith(("http:", "https:"))
+                and not proxy_bypass("openrouter.ai")):
+            options["proxy"] = proxies["https"]
         response = httpx.post(
-            ENDPOINT, timeout=httpx.Timeout(45, connect=8),
+            ENDPOINT, timeout=httpx.Timeout(45, connect=8), **options,
             headers={"Authorization": f"Bearer {key.get_secret_value().strip()}"},
             json={"model": model, "messages": request_messages, **run.options},
         )
