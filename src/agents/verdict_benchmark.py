@@ -10,7 +10,7 @@ from statistics import median
 from pydantic import BaseModel
 
 from src.agents.verdict import (
-    MODELS, PROMPT, REQUEST_OPTIONS, Evidence, Item, Run, match_quote_excerpt, normalize, request_verdict,
+    MODELS, PROMPT, REQUEST_OPTIONS, SECTION_LABELS, Evidence, Item, Run, match_quote_excerpt, normalize, request_verdict,
     source_id_diagnostics, validation_diagnostics,
 )
 
@@ -119,7 +119,15 @@ def report(cases: list[Case], timestamp: str) -> str:
             if run.aggregate and run.judge:
                 lines += [f"Проверяющая модель — {run.judge['model']}.", ""]
             if run.aggregate and run.accepted:
-                lines += ["**Общий вывод по найденным связям**", "", normalize(run.conclusion), ""]
+                lines += ["**Общий вывод по найденным связям**", "", normalize(run.overview), ""]
+                for category, heading in SECTION_LABELS.items():
+                    items = [item for item in run.findings if item.category == category]
+                    if items:
+                        lines += [f"**{heading}**", ""]
+                        for item in items:
+                            pair = case.evidence[item.id - 1].pair
+                            lines += [f"- [{item.id}] {pair} — {normalize(item.explanation)}"]
+                        lines.append("")
             elif run.accepted:
                 for item in run.items:
                     lines += [f"[{item.id}] {normalize(item.explanation)}", ""]

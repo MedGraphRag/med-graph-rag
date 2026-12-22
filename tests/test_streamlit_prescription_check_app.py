@@ -158,7 +158,10 @@ def test_form_checks_each_selected_medication_and_diagnosis(form):
         call("test-b", "Z99.8"), call("test-b", "Z99.9"),
     ]
     checker.check_drug_drug.assert_called_once_with("test-a", "test-b")
-    assert len([item for item in app.info if "связь не найдена" in item.value]) == 5
+    assert len(app.info) == 1
+    assert any("Пар без данных — 5." in item.value for item in app.caption)
+    assert not app.text
+    assert not {"**Связи с диагнозами**", "**Взаимодействия препаратов**"} & {m.value for m in app.markdown}
 
 
 def test_existing_form_checks_interactions_without_diagnoses(form):
@@ -239,7 +242,8 @@ def test_form_offers_distinct_alternatives_for_ambiguous_drug(form):
     submit(app)
 
     assert any("Уточните препарат" in item.value for item in app.warning)
-    assert [element.value for element in app.text][1:] == [
+    assert not app.info
+    assert [element.value for element in app.text] == [
         "Варианты для Препарат А", "Вариант А · МНН test-a", "Вариант Б · МНН test-b",
     ]
 
@@ -251,14 +255,14 @@ def test_form_distinguishes_empty_result_from_connection_failure(form):
         drug_search=DrugSearchResult(query="Препарат А"),
     )
     submit(app)
-    assert any(item.value == "В доступных источниках связь не найдена." for item in app.info)
+    assert len(app.info) == 1 and "связи для проверенных пар не найдены" in app.info[0].value
     assert not app.error
 
     checker.check_drug_disease.side_effect = ServiceUnavailable("internal-db-address")
     submit(app)
     assert app.error[0].value.startswith("Проверку выполнить не удалось.")
     assert "internal-db-address" not in app.error[0].value
-    assert all("связь не найдена" not in item.value for item in app.info)
+    assert not app.info
 
 
 def test_form_opens_even_when_catalog_cannot_be_loaded(form):
@@ -365,7 +369,7 @@ def test_incomplete_openrouter_response_keeps_all_graph_sources(form, monkeypatc
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="test-a"), matches=(first, second),
     )
-    content = json.dumps({"source_ids": [1], "conclusion": "Тестовое объяснение."})
+    content = json.dumps(structured([1], "Тестовое объяснение."))
     response = httpx.Response(200, request=httpx.Request("POST", verdict.ENDPOINT), json={
         "choices": [{"message": {"content": content}}],
     })
@@ -383,7 +387,7 @@ def test_incomplete_openrouter_response_keeps_all_graph_sources(form, monkeypatc
     assert any(first.source.quote in item.value and second.source.quote in item.value for item in app.text)
 
 
-def test_same_inn_deduplicates_and_shows_one_judged_conclusion(form, monkeypatch):
+def test_same_inn_deduplicates_and_shows_one_judged_overview(form, monkeypatch):
     from src.config import settings
 
     app, checker = form
@@ -398,9 +402,8 @@ def test_same_inn_deduplicates_and_shows_one_judged_conclusion(form, monkeypatch
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="test-a"), matches=(first, second),
     )
-    conclusion = "Единый вывод по обеим записям."
     post = Mock(side_effect=[
-        completion({"source_ids": [1, 2], "conclusion": conclusion}),
+        completion(structured([1, 2], "Обзор найденных связей.")),
         completion({"supported": True, "checks": [{"id": 1, "result": "ok"}, {"id": 2, "result": "ok"}]}),
     ])
     monkeypatch.setattr(verdict.httpx, "post", post)
@@ -416,10 +419,22 @@ def test_same_inn_deduplicates_and_shows_one_judged_conclusion(form, monkeypatch
     assert json.loads(judge["messages"][1]["content"])["sources"] == sources
     assert any("Повторяющихся записей в вердикте объединено: 2" in item.value for item in app.caption)
     texts = [item.value for item in app.text]
-    assert texts.count(conclusion) == 1
+    assert texts.count("Обзор найденных связей.") == 1
+    assert any("Торговый А (МНН: test-a) · Z99.8 — Ограничение" in t for t in texts)
+    assert "• Возраст [1, 2]" not in texts
+    assert "Торговый А" not in json.dumps([draft, judge], ensure_ascii=False)
+    headings = [m.value for m in app.markdown]
+    assert "**Ограничения и предостережения**" in headings
+    assert "**Противопоказания по источникам**" not in headings
+    assert "**Что нужно уточнить**" not in headings and "**Итог**" not in headings
     assert "Первая, тестовая цитата." in texts
     assert first.source.quote in texts and second.source.quote in texts
     assert "**Общий вывод по найденным связям**" in [item.value for item in app.markdown]
+
+
+def structured(ids, summary):
+    return {"summary": summary,
+            "findings": [{"id": i, "category": "precaution", "explanation": "Ограничение при условии."} for i in ids]}
 
 
 def completion(payload):
@@ -444,7 +459,7 @@ def test_rejected_text_show_only_original_graph_evidence(form, monkeypatch):
         drug_search=DrugSearchResult(query="test-a"), auto_checked_matches=(relation,),
     )
     rejected = "Тестовое объяснение с отсутствующим в источнике числом 9999."
-    content = json.dumps({"source_ids": [1], "conclusion": rejected})
+    content = json.dumps(structured([1], rejected))
     post = Mock(return_value=httpx.Response(200, request=httpx.Request("POST", verdict.ENDPOINT), json={
         "choices": [{"message": {"content": content}}],
     }))
@@ -477,9 +492,11 @@ def test_ui_displays_corrected_model_verdict_after_text_failure(form, monkeypatc
     checker.check_drug_disease.return_value = DrugDiseaseNameCheckResult(
         drug_search=DrugSearchResult(query="test-a"), matches=(relation,),
     )
+    corrected = structured([1], "Проверенный обзор.")
+    corrected["findings"][0]["explanation"] = "В КР приведена #тестовая**  формулировка.\nПродолжение."
     post = Mock(side_effect=[
-        completion({"source_ids": [1], "conclusion": "В КР указано 999."}),
-        completion({"source_ids": [1], "conclusion": "В КР приведена #тестовая**  формулировка.\nПродолжение."}),
+        completion(structured([1], "В КР указано 999.")),
+        completion(corrected),
         completion({"supported": True, "checks": [{"id": 1, "result": "ok"}]}),
     ])
     monkeypatch.setattr(verdict.httpx, "post", post)
@@ -491,7 +508,7 @@ def test_ui_displays_corrected_model_verdict_after_text_failure(form, monkeypatc
     assert "**Общий вывод по найденным связям**" in labels
     assert "**Сводка по графу (без объяснения модели)**" not in labels
     assert not any("Общий вывод не показан" in entry.value for entry in app.warning)
-    assert "В КР приведена тестовая формулировка. Продолжение." in [entry.value for entry in app.text]
+    assert any("В КР приведена тестовая формулировка. Продолжение." in entry.value for entry in app.text)
     assert "В КР указано 999." not in [entry.value for entry in app.text]
 
 
@@ -508,9 +525,9 @@ def test_global_judge_refusal_keeps_one_visible_result(form, monkeypatch, repair
             source={"document_id": name, "location": "Страница 7", "quote": name},
         ) for name in ("Первое условие.", "Второе условие.")),
     )
-    draft = {"source_ids": [1, 2], "conclusion": "Отклонённое обобщение."}
+    draft = structured([1, 2], "Отклонённое обобщение.")
     review = {"supported": False, "checks": [{"id": 1, "result": "ok"}, {"id": 2, "result": "ok"}]}
-    fixed = {"source_ids": [1, 2], "conclusion": "Исправленный вывод по обеим связям."}
+    fixed = structured([1, 2], "Исправленный вывод по обеим связям.")
     post = Mock(side_effect=[completion(draft), completion(review), completion(fixed),
                              completion(review | {"supported": repaired})] + ([] if repaired else [completion(draft)] * 4))
     monkeypatch.setattr(verdict.httpx, "post", post)
@@ -521,8 +538,8 @@ def test_global_judge_refusal_keeps_one_visible_result(form, monkeypatch, repair
     assert "общий текст" in messages[3]["content"]
     assert [m.value for m in app.markdown].count("**Общий вывод по найденным связям**") == 1
     texts = [t.value for t in app.text]
-    assert draft["conclusion"] not in texts
-    assert (fixed["conclusion"] in texts) == repaired
+    assert draft["summary"] not in texts
+    assert (fixed["summary"] in texts) == repaired
     if not repaired:
         assert any("Первое условие." in t and "Второе условие." in t for t in texts)
         assert any("Составлен по источникам графа" in c.value for c in app.caption)
@@ -542,7 +559,7 @@ def test_automatic_verdict_switches_author_and_missing_key_skips_api(form, monke
     )
     post = Mock(side_effect=[
         httpx.Response(429, request=httpx.Request("POST", verdict.ENDPOINT)),
-        completion({"source_ids": [1], "conclusion": "Вывод резервной модели."}),
+        completion(structured([1], "Вывод резервной модели.")),
         completion({"supported": True, "checks": [{"id": 1, "result": "ok"}]}),
     ])
     monkeypatch.setattr(verdict.httpx, "post", post)
@@ -556,3 +573,31 @@ def test_automatic_verdict_switches_author_and_missing_key_skips_api(form, monke
     assert post.call_count == 3
     assert any("Составлен по источникам графа" in c.value for c in app.caption)
     assert not any(t.value == "Вывод резервной модели." for t in app.text)
+
+
+def test_mixed_results_show_only_matches_and_group_ambiguous_names(form):
+    app, checker = form
+    match = ConfirmedContraindication(
+        drug_inn="test-a", icd10_code="Z99.8",
+        source={"document_id": "test", "location": "Страница 7", "quote": "Найденная связь."},
+    )
+    ambiguous = DrugDiseaseNameCheckResult(drug_search=DrugSearchResult(
+        query="Препарат Б", ambiguous=True, matches=[DrugMatch(trade_name="Вариант Б", inn="test-b")],
+    ))
+    checker.check_drug_disease.side_effect = [
+        DrugDiseaseNameCheckResult(drug_search=DrugSearchResult(query="test-a"), matches=(match,)),
+        DrugDiseaseNameCheckResult(drug_search=DrugSearchResult(query="test-a")),
+        ambiguous, ambiguous,
+    ]
+    checker.check_drug_drug.return_value = DrugDrugNameCheckResult(
+        first_drug_search=DrugSearchResult(query="test-a"), second_drug_search=ambiguous.drug_search,
+    )
+    app.multiselect(key="medications").set_value(["test-a", "Препарат Б"])
+    app.multiselect(key="diagnoses").set_value(["Z99.8 — Диагноз А", "Z99.9 — Диагноз Б"])
+    app.button[0].click().run()
+    assert not app.exception and not app.info
+    texts = [t.value for t in app.text]
+    assert "test-a · Z99.8" in texts and "test-a · Z99.9" not in texts
+    assert texts.count("Варианты для Препарат Б") == 1
+    assert any("Пар без данных — 1." in c.value for c in app.caption)
+    assert "**Взаимодействия препаратов**" not in [m.value for m in app.markdown]
