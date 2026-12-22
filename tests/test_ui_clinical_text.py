@@ -25,3 +25,17 @@ def test_normalize_unicode_and_remove_visual_line_wraps_preserving_list_boundari
 
 def test_compound_word_wrapped_at_hyphen():
     assert format_clinical_text("желудочно-\nкишечного тракта") == "желудочно-кишечного тракта"
+
+
+def test_long_quote_and_original_use_container_width(monkeypatch):
+    from unittest.mock import Mock, call
+    from src.ui.components import clinical_text
+
+    quote = "Контроль АД и пульса.\n" + "длинныйфрагмент" * 50 + " 145/90 мм рт.ст."
+    text = Mock()
+    monkeypatch.setattr(clinical_text.st, "text", text)
+    clinical_text.show_clinical_quote(quote)
+    assert text.call_args_list == [
+        call(quote.replace("\n", " "), width="stretch"),
+        call(quote, width="stretch"),
+    ]

@@ -17,7 +17,7 @@ from src.agents.prescription_workflow import (
     local_prescription_checker,
 )
 from src.agents.combined_verdict import judge_for, request_automatic_verdict
-from src.agents.verdict import Evidence, source_recommendation, validation_diagnostics
+from src.agents.verdict import SECTION_LABELS, Evidence, Run, source_recommendation, validation_diagnostics
 from src.agents.verdict_benchmark import Case, export_json, report as make_report, slide
 from src.graph.grls_dictionary import DEFAULT_DICTIONARY
 from src.graph.prescription_checker import ConfirmedInteraction
@@ -56,21 +56,6 @@ def show_finding(finding: PrescriptionFinding) -> None:
                 st.text(format_clinical_text(condition))
 
 
-def show_report(report: PrescriptionState) -> None:
-    """Display the graph results or ask the user to clarify an ambiguous drug."""
-    if report["result"].status == "ambiguous":
-        st.warning("Название неоднозначно. Уточните препарат по одному из вариантов.")
-        for query, options in report["alternatives"].items():
-            st.text(f"Варианты для {query}")
-            for option in options:
-                st.text(option)
-    elif report["findings"]:
-        for finding in report["findings"]:
-            show_finding(finding)
-    else:
-        st.info("В доступных источниках связь не найдена.")
-
-
 def graph_conclusion(evidence: list[Evidence]) -> str:
     """Keep one source-based result visible even when the draft failed review."""
     lines = []
@@ -95,7 +80,44 @@ def graph_conclusion(evidence: list[Evidence]) -> str:
     return "\n\n".join(lines)
 
 
-def show_verdict(reports: list[PrescriptionState]) -> None:
+def show_reviewed_verdict(run: Run, evidence: list[Evidence], medications: list[tuple[str, str]]) -> None:
+    """Resolve labels locally. Never send the user's input to the author or judge."""
+    names: dict[str, list[str]] = {}
+    for label, inn in medications:
+        if label.endswith(f" (МНН: {inn})"):
+            names.setdefault(inn.casefold(), []).append(label)
+
+    def drug_label(inn: str) -> str:
+        return " / ".join(dict.fromkeys(names.get(inn.casefold(), [inn])))
+
+    st.text(format_clinical_text(run.overview))
+    for category, heading in SECTION_LABELS.items():
+        rows = [item for item in run.findings if item.category == category]
+        if not rows:
+            continue
+        st.markdown(f"**{heading}**")
+        for item in rows:
+            src = evidence[item.id - 1]
+            inn, _, diagnosis = src.pair.partition(" · МКБ-10 ")
+            if src.kind == "interaction":
+                # Split only on a known drug boundary, not inside a combination INN.
+                label = src.pair
+                for _, first in medications:
+                    if label.casefold().startswith(first.casefold() + " + "):
+                        second = label[len(first) + 3:]
+                        if any(second.casefold() == other.casefold() for _, other in medications):
+                            label = f"{drug_label(first)} + {drug_label(second)}"
+                            break
+            else:
+                label = drug_label(inn)
+                if diagnosis:
+                    label += " · " + diagnosis.split(" (")[0]
+            text = format_clinical_text(item.explanation, hide_reference_marks=True)
+            st.text(f"{label} — {text}")
+            st.caption(f"[{item.id}] КР {src.document_id} · {format_clinical_text(src.location)}")
+
+
+def show_verdict(reports: list[PrescriptionState], medications: list[tuple[str, str]]) -> None:
     """Show the first reviewed conclusion or the source-based fallback."""
     all_evidence = [entry for result in reports for entry in result["evidence"]]
     # Different trade names for the same INN may lead to exactly the same evidence.
@@ -109,6 +131,8 @@ def show_verdict(reports: list[PrescriptionState]) -> None:
     if missing:
         st.caption(f"Пар без данных — {missing}. Отсутствие связи не доказывает безопасность.")
     if not evidence:
+        if missing:
+            st.info("В доступных источниках связи для проверенных пар не найдены.")
         return
     if len(all_evidence) > len(evidence):
         st.caption(f"Повторяющихся записей в вердикте объединено: {len(all_evidence) - len(evidence)}. "
@@ -116,8 +140,8 @@ def show_verdict(reports: list[PrescriptionState]) -> None:
     interactions = sum(entry.kind == "interaction" for entry in evidence)
     auto = sum(entry.status == "auto_checked" for entry in evidence)
     st.markdown(
-        f"В КР найдено указаний на противопоказания — **{len(evidence) - interactions}**, "
-        f"на взаимодействия — **{interactions}**. Только автоматическую проверку прошли **{auto}**. "
+        f"Связей с диагнозами — **{len(evidence) - interactions}**, "
+        f"между препаратами — **{interactions}**. Только автоматическую проверку прошли **{auto}**. "
         "Применимость к конкретному случаю должен оценить врач."
     )
     from src.config import settings
@@ -133,10 +157,10 @@ def show_verdict(reports: list[PrescriptionState]) -> None:
         finally:
             status.empty()
 
-    primary = next((run for run in case.runs if run.accepted and run.conclusion), None)
+    primary = next((run for run in case.runs if run.accepted and run.overview and run.findings), None)
     st.markdown("**Общий вывод по найденным связям**")
     if primary:
-        st.text(format_clinical_text(primary.conclusion, hide_reference_marks=True))
+        show_reviewed_verdict(primary, evidence, medications)
         elapsed = sum(run.seconds for run in case.runs)
         st.caption(f"Автор — {primary.model} · Проверка — {primary.judge['model']} · {elapsed:.2f} с")
         if len(case.runs) > 1 or primary.judge["model"] != judge_for(primary.model):
@@ -218,18 +242,31 @@ def show_prescription_checks(
                        "".join(traceback.format_tb(error.__traceback__)))
         return
 
+    all_reports = [report for _, report in contraindications + interactions]
     verdict = st.container()
+    alternatives = {}
+    for report in all_reports:
+        alternatives.update(report["alternatives"])
+    if alternatives:
+        st.warning("Название неоднозначно. Уточните препарат по одному из вариантов.")
+        for query, options in alternatives.items():
+            st.text(f"Варианты для {query}")
+            for option in options:
+                st.text(option)
+
     for heading, reports in (
         ("Связи с диагнозами", contraindications),
         ("Взаимодействия препаратов", interactions),
     ):
-        if reports:
+        matches = [(label, report) for label, report in reports if report["findings"]]
+        if matches:
             st.markdown(f"**{heading}**")
-            for label, report in reports:
+            for label, report in matches:
                 st.text(label)
-                show_report(report)
+                for finding in report["findings"]:
+                    show_finding(finding)
     with verdict:
-        show_verdict([result for _, result in contraindications + interactions])
+        show_verdict(all_reports, medications)
 
 
 st.set_page_config(
@@ -333,9 +370,16 @@ icd10_options = sorted(
     {label for label, code in icd10_codes.items() if code in available_codes} | set(current_diagnoses)
 )
 
-# Button styling.
+# Keep long PDF fragments inside the results column.
 st.markdown("""
     <style>
+    .st-key-prescription_results [data-testid="stText"],
+    .st-key-prescription_results [data-testid="stText"] pre {
+        max-width: 100%;
+        min-width: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
     .stButton button {
         background-color: #0071e3;
         color: #ffffff;
@@ -388,7 +432,7 @@ with col_form:
             submitted = st.button("Проверить назначения")
 
 with col_results:
-    with st.container(border=True):
+    with st.container(border=True, key="prescription_results"):
         st.subheader("Результаты проверки")
 
         if submitted:

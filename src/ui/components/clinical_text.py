@@ -44,6 +44,6 @@ def format_clinical_text(text: str, *, hide_reference_marks: bool = False) -> st
 def show_clinical_quote(original: str) -> None:
     """Render the readable source and keep its precise original available for audit."""
     st.markdown("**Цитата**")
-    st.text(format_clinical_text(original, hide_reference_marks=True))
+    st.text(format_clinical_text(original, hide_reference_marks=True), width="stretch")
     with st.expander("Показать оригинальную цитату"):
-        st.text(original)
+        st.text(original, width="stretch")
